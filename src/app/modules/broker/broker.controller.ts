@@ -1,3 +1,4 @@
+import { AppError } from "../../classes/appError";
 import handleAsyncRequest from "../../utils/handleAsyncRequest";
 import { successResponse } from "../../utils/successResponse";
 import brokerServices from "./broker.service";
@@ -12,7 +13,8 @@ const signUp = handleAsyncRequest(async (req, res) => {
 });
 
 const getMe = handleAsyncRequest(async (req: any, res) => {
-  const email = req?.user?.email;
+  // admins act on any account; everyone else only on their own
+  const email = req?.user?.role === "admin" ? undefined : req?.user?.email;
   const result = await brokerServices.getMe(email);
   successResponse(res, {
     message: "Broker profile retrieved successfully!",
@@ -29,9 +31,16 @@ const getAllBrokers = handleAsyncRequest(async (req, res) => {
   });
 });
 
-const getSingleBroker = handleAsyncRequest(async (req, res) => {
+const getSingleBroker = handleAsyncRequest(async (req: any, res) => {
   const id = req.params.id;
   const result = await brokerServices.getSingleBroker(id);
+  // a profile holds contact details and documents: owner or admin only
+  if (
+    !result ||
+    (req.user?.role !== "admin" && (result as any).email !== req.user?.email)
+  ) {
+    throw new AppError(404, "Account not found");
+  }
   successResponse(res, {
     message: "Broker retrieved successfully!",
     data: result,
@@ -39,7 +48,8 @@ const getSingleBroker = handleAsyncRequest(async (req, res) => {
 });
 
 const updateBroker = handleAsyncRequest(async (req: any, res) => {
-  const email = req?.user?.email;
+  // admins act on any account; everyone else only on their own
+  const email = req?.user?.role === "admin" ? undefined : req?.user?.email;
 
   const id = req.params.id;
   const result = await brokerServices.updateBroker(
@@ -74,7 +84,8 @@ const blockBroker = handleAsyncRequest(async (req, res) => {
 
 const deleteBroker = handleAsyncRequest(async (req: any, res) => {
   const id = req.params.id;
-  const email = req?.user?.email;
+  // admins act on any account; everyone else only on their own
+  const email = req?.user?.role === "admin" ? undefined : req?.user?.email;
   const result = await brokerServices.deleteBroker(id, email);
   successResponse(res, {
     message: "Broker deleted successfully!",

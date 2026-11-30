@@ -1,9 +1,10 @@
+import { AppError } from "../../classes/appError";
 import handleAsyncRequest from "../../utils/handleAsyncRequest";
 import { successResponse } from "../../utils/successResponse";
 import vendorServices from "./vendor.service";
 
 const signUp = handleAsyncRequest(async (req, res) => {
-  const result = await vendorServices.signUp(req.body, req.files as any);
+  const result = await vendorServices.signUp(req.body, (req.files as any) || {});
   successResponse(res, {
     message: "Vendor account created successfully!",
     data: result,
@@ -12,7 +13,8 @@ const signUp = handleAsyncRequest(async (req, res) => {
 });
 
 const getMe = handleAsyncRequest(async (req: any, res) => {
-  const email = req?.user?.email;
+  // admins act on any account; everyone else only on their own
+  const email = req?.user?.role === "admin" ? undefined : req?.user?.email;
   const result = await vendorServices.getMe(email);
   successResponse(res, {
     message: "Vendor profile retrieved successfully!",
@@ -29,9 +31,16 @@ const getAllVendors = handleAsyncRequest(async (req, res) => {
   });
 });
 
-const getSingleVendor = handleAsyncRequest(async (req, res) => {
+const getSingleVendor = handleAsyncRequest(async (req: any, res) => {
   const vendorId = req.params.id;
   const result = await vendorServices.getSingleVendor(vendorId);
+  // a profile holds contact details and documents: owner or admin only
+  if (
+    !result ||
+    (req.user?.role !== "admin" && (result as any).email !== req.user?.email)
+  ) {
+    throw new AppError(404, "Account not found");
+  }
   successResponse(res, {
     message: "Vendor retrieved successfully!",
     data: result,
@@ -39,13 +48,14 @@ const getSingleVendor = handleAsyncRequest(async (req, res) => {
 });
 
 const updateVendor = handleAsyncRequest(async (req: any, res) => {
-  const email = req?.user?.email;
+  // admins act on any account; everyone else only on their own
+  const email = req?.user?.role === "admin" ? undefined : req?.user?.email;
   const id = req.params.id;
   const result = await vendorServices.updateVendor(
     id,
     req.body,
     email,
-    req.files as any,
+    (req.files as any) || {},
   );
   successResponse(res, {
     message: "Vendor updated successfully!",
@@ -73,7 +83,8 @@ const blockVendor = handleAsyncRequest(async (req: any, res) => {
 
 const deleteVendor = handleAsyncRequest(async (req: any, res) => {
   const id = req.params.id;
-  const email = req?.user?.email;
+  // admins act on any account; everyone else only on their own
+  const email = req?.user?.role === "admin" ? undefined : req?.user?.email;
   const result = await vendorServices.deleteVendor(id, email);
   successResponse(res, {
     message: "Vendor deleted successfully!",

@@ -243,8 +243,8 @@ const updateVendor = async (
     throw new AppError(404, "Store not found");
   }
 
-  // Initialize images array for new uploads
-  const images = [];
+  // Upload new cover images
+  const images: string[] = [];
   if (files.images?.length) {
     for (const file of files.images) {
       const imageUrl = await uploadToS3(file);
@@ -252,23 +252,38 @@ const updateVendor = async (
     }
   }
 
-  // If no new images, keep the existing cover images
-  if (images.length > 0) {
-    payload.cover_images = images; // Assign new images if present
-  } else if (!payload.cover_images || payload.cover_images.length === 0) {
-    // If no images are uploaded and no cover_images in the payload, keep the existing ones
-    payload.cover_images = store.cover_images || [];
-  }
-
   const {
     store_name,
     store_description,
     location,
-    cover_images = [],
-    images_to_delete = [],
-    images_to_keep = [],
+    images_to_delete,
+    images_to_keep,
+    // never taken from the client
+    // eslint-disable-next-line @typescript-eslint/no-unused-vars
+    cover_images: _ignoredCoverImages,
     ...vendorData
   } = payload;
+
+  // Only the store's own images can be kept or removed.
+  //  - keep/delete lists given: keep what was asked, add the new uploads
+  //  - only new uploads given: they replace the current images
+  //  - nothing given: images stay as they are
+  const currentImages = store.cover_images || [];
+  const hasImageInstructions =
+    Array.isArray(images_to_keep) || Array.isArray(images_to_delete);
+  let keptImages = currentImages;
+  if (hasImageInstructions) {
+    keptImages = (images_to_keep ?? currentImages).filter(
+      (image) =>
+        currentImages.includes(image) && !(images_to_delete ?? []).includes(image),
+    );
+  } else if (images.length > 0) {
+    keptImages = [];
+  }
+  const storeCoverImgs = [...keptImages, ...images].slice(0, 4);
+  const removedImages = currentImages.filter(
+    (image) => !storeCoverImgs.includes(image),
+  );
 
   const session = await mongoose.startSession();
 
@@ -284,10 +299,10 @@ const updateVendor = async (
       { session, new: true },
     );
 
-    const storeCoverImgs = [...images_to_keep, ...cover_images];
     const storeData = {
       name: store_name,
-      cover_images: storeCoverImgs,
+      // an empty list falls back to the default cover
+      ...(storeCoverImgs.length ? { cover_images: storeCoverImgs } : {}),
       description: store_description,
       location,
     };
@@ -298,23 +313,22 @@ const updateVendor = async (
       { session, new: true },
     );
 
-    if (updatedStore) {
-      if (images_to_delete.length) {
-        for (const image of images_to_delete) {
-          await deleteFromS3(image);
-        }
-      }
-    }
-
-    if (payload.tax_document && vendor.tax_document) {
-      await deleteFromS3(vendor.tax_document);
-    }
+    const previousTaxDocument = vendor.tax_document;
 
     await session.commitTransaction();
+
+    // Remove replaced files only once the database no longer references them
+    if (updatedStore && storeCoverImgs.length) {
+      for (const image of removedImages) {
+        await deleteFromS3(image);
+      }
+    }
+    if (files.document?.length && previousTaxDocument) {
+      await deleteFromS3(previousTaxDocument);
+    }
     return { updatedVendor, updatedStore };
   } catch (error: any) {
-    await session.abortTransaction();
-    console.log("error, ", error);
+    if (session.inTransaction()) await session.abortTransaction();
     throw new AppError(500, error.message || "Error updating vendor");
   } finally {
     session.endSession();

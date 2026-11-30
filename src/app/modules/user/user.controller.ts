@@ -1,9 +1,10 @@
+import { AppError } from "../../classes/appError";
 import handleAsyncRequest from "../../utils/handleAsyncRequest";
 import { successResponse } from "../../utils/successResponse";
 import userServices from "./user.service";
 
 const signUp = handleAsyncRequest(async (req, res) => {
-  const result = await userServices.signUp(req.body, req.files as any);
+  const result = await userServices.signUp(req.body, (req.files as any) || {});
   successResponse(res, {
     message: "User created successfully!",
     data: result,
@@ -20,9 +21,16 @@ const getAllUsers = handleAsyncRequest(async (req, res) => {
   });
 });
 
-const getSingleUser = handleAsyncRequest(async (req, res) => {
+const getSingleUser = handleAsyncRequest(async (req: any, res) => {
   const id = req.params.id;
   const result = await userServices.getSingleUser(id);
+  // a profile holds contact details and documents: owner or admin only
+  if (
+    !result ||
+    (req.user?.role !== "admin" && (result as any).email !== req.user?.email)
+  ) {
+    throw new AppError(404, "Account not found");
+  }
   successResponse(res, {
     message: "User retrieved successfully!",
     data: result,
@@ -32,8 +40,8 @@ const getSingleUser = handleAsyncRequest(async (req, res) => {
 const updateUser = handleAsyncRequest(async (req: any, res) => {
   const result = await userServices.updateUser(
     req.body,
-    req?.user?.email,
-    req.files as any,
+    req?.user?.role === "admin" ? undefined : req?.user?.email,
+    (req.files as any) || {},
   );
   successResponse(res, {
     message: "Profile updated successfully!",
@@ -61,7 +69,8 @@ const approveUser = handleAsyncRequest(async (req, res) => {
 
 const deleteUser = handleAsyncRequest(async (req: any, res) => {
   const id = req.params.id;
-  const email = req?.user?.email;
+  // admins act on any account; everyone else only on their own
+  const email = req?.user?.role === "admin" ? undefined : req?.user?.email;
   const result = await userServices.deleteUser(id, email);
   successResponse(res, {
     message: "User deleted successfully!",
@@ -70,7 +79,8 @@ const deleteUser = handleAsyncRequest(async (req: any, res) => {
 });
 
 const getMe = handleAsyncRequest(async (req: any, res) => {
-  const email = req?.user?.email;
+  // admins act on any account; everyone else only on their own
+  const email = req?.user?.role === "admin" ? undefined : req?.user?.email;
   const result = await userServices.getMe(email);
   successResponse(res, {
     message: "User profile retrieved successfully!",

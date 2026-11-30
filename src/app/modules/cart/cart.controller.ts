@@ -25,7 +25,7 @@ const getCartByUser = handleAsyncRequest(async (req: any, res) => {
 
 const increaseQuantity = handleAsyncRequest(async (req: any, res) => {
   const id = req.params.id;
-  const result = await cartService.increaseQuantity(id);
+  const result = await cartService.increaseQuantity(id, req.user.email);
   successResponse(res, {
     message: "Cart quantity updated successfully!",
     data: result,
@@ -34,7 +34,7 @@ const increaseQuantity = handleAsyncRequest(async (req: any, res) => {
 
 const decreaseQuantity = handleAsyncRequest(async (req: any, res) => {
   const id = req.params.id;
-  const result = await cartService.decreaseQuantity(id);
+  const result = await cartService.decreaseQuantity(id, req.user.email);
   successResponse(res, {
     message: "Cart quantity updated successfully!",
     data: result,
@@ -43,7 +43,7 @@ const decreaseQuantity = handleAsyncRequest(async (req: any, res) => {
 
 const deleteCart = handleAsyncRequest(async (req: any, res) => {
   const id = req.params.id;
-  const result = await cartService.deleteCart(id);
+  const result = await cartService.deleteCart(id, req.user.email);
   successResponse(res, {
     message: "Cart deleted successfully!",
     data: result,

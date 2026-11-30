@@ -37,9 +37,12 @@ const resetForgottenPassword = handleAsyncRequest(async (req, res) => {
   });
 });
 
-const createNewPassword = handleAsyncRequest(async (req, res) => {
-  const payload = req.body;
-  const result = await AuthServices.createNewPassword(payload);
+const createNewPassword = handleAsyncRequest(async (req: any, res) => {
+  const result = await AuthServices.createNewPassword({
+    email: req.user.email,
+    oldPassword: req.body.oldPassword,
+    newPassword: req.body.newPassword,
+  });
   successResponse(res, {
     message: "New password created successfully!",
     data: result,

@@ -1,4 +1,4 @@
-import mongoose, { ObjectId } from "mongoose";
+import mongoose from "mongoose";
 import { AppError } from "../../classes/appError";
 import { ProductModel } from "../product/product.model";
 import UserModel from "../user/user.model"
@@ -12,9 +12,50 @@ const getDiscountedPrice = (price: number, discount?: number) => {
   return Number(discountedPrice.toFixed(2));
 };
 
-const addToCart = async (payload: TCart, currentUserEmail: string) => {
-  const user = await UserModel.findOne({ email: currentUserEmail, is_deleted: false });
+const getCurrentUser = async (email: string) => {
+  const user = await UserModel.findOne({ email, is_deleted: false });
   if (!user) throw new AppError(404, "Invalid user id");
+  return user;
+};
+
+// A cart row can only be touched by the customer it belongs to
+const getOwnCart = async (cartId: string, email: string) => {
+  if (!mongoose.isValidObjectId(cartId)) {
+    throw new AppError(400, "Invalid cart id");
+  }
+  const user = await getCurrentUser(email);
+  const cart = await CartModel.findOne({ _id: cartId, user: user._id });
+  if (!cart) throw new AppError(404, "Invalid cart id");
+  return cart;
+};
+
+// Reserves stock for the cart. The stock condition is part of the update, so
+// two customers can never both take the last item.
+const reserveStock = async (
+  productId: any,
+  quantity: number,
+  session: mongoose.ClientSession,
+) => {
+  const reserved = await ProductModel.updateOne(
+    { _id: productId, is_deleted: false, quantity: { $gte: quantity } },
+    { $inc: { quantity: -quantity } },
+    { session },
+  );
+  if (reserved.modifiedCount !== 1) {
+    throw new AppError(400, "Product is out of stock");
+  }
+};
+
+const addToCart = async (payload: TCart, currentUserEmail: string) => {
+  const user = await getCurrentUser(currentUserEmail);
+
+  const quantity = Number(payload.quantity);
+  if (!Number.isInteger(quantity) || quantity < 1) {
+    throw new AppError(400, "Quantity must be a whole number of at least 1");
+  }
+  if (!mongoose.isValidObjectId(String(payload.product))) {
+    throw new AppError(400, "Invalid product id");
+  }
 
   const product = await ProductModel.findOne({ _id: payload.product, is_deleted: false });
   if (!product) throw new AppError(404, "Invalid product id");
@@ -22,26 +63,32 @@ const addToCart = async (payload: TCart, currentUserEmail: string) => {
 
   try {
     session.startTransaction();
-    const cart = await CartModel.findOne({ user: user._id, product: payload.product });
-    if (cart) {
-      const quantity = cart.quantity + payload.quantity;
-      const subtotal = product.price * quantity;
-      cart.quantity = quantity;
-      cart.subtotal = Number(subtotal.toFixed(2));
-      const result = await cart.save({ session });
-      await product.updateOne({ $inc: { quantity: -payload.quantity } }, { session });
-      await session.commitTransaction();
-      return result;
-    }
+    await reserveStock(product._id, quantity, session);
 
-    payload.subtotal = product.price * payload.quantity;
-    payload.user = user._id as unknown as ObjectId;
-    const result = await CartModel.create([payload], { session });
-    await product.updateOne({ $inc: { quantity: -payload.quantity } }, { session });
+    const cart = await CartModel.findOne({ user: user._id, product: product._id }).session(session);
+    let result;
+    if (cart) {
+      cart.quantity += quantity;
+      cart.subtotal = Number((product.price * cart.quantity).toFixed(2));
+      result = await cart.save({ session });
+    } else {
+      result = await CartModel.create(
+        [
+          {
+            user: user._id,
+            product: product._id,
+            quantity,
+            subtotal: Number((product.price * quantity).toFixed(2)),
+          },
+        ],
+        { session },
+      );
+    }
     await session.commitTransaction();
     return result;
   } catch (error: any) {
     await session.abortTransaction();
+    if (error instanceof AppError) throw error;
     throw new AppError(500, error.message || "Error creating cart!");
   } finally {
     session.endSession();
@@ -54,7 +101,7 @@ const getCartByUser = async (currentUserEmail: string, query: Record<string, any
   const user = await UserModel.findOne({ email: currentUserEmail, is_deleted: false });
   if (!user) throw new AppError(404, "Invalid user id");
 
-  const result = await CartModel.find({ user: user._id })
+  const allCarts = await CartModel.find({ user: user._id })
     .populate({
       path: "product",
       select: "name images price discount store",
@@ -63,6 +110,9 @@ const getCartByUser = async (currentUserEmail: string, query: Record<string, any
         select: "location",
       },
     });
+
+  // rows whose product or store no longer exists cannot be bought
+  const result = allCarts.filter((cart: any) => cart.product?.store?._id);
 
   const uniqueStoreIds = Array.from(
     new Map(
@@ -75,6 +125,14 @@ const getCartByUser = async (currentUserEmail: string, query: Record<string, any
 
   if (typeof userCoords === 'string') {
     userCoords = userCoords?.split(',')?.map(item => Number(item));
+  }
+  // "null", empty or partial coordinates mean "no location yet"
+  if (
+    !Array.isArray(userCoords) ||
+    userCoords.length !== 2 ||
+    !userCoords.every((value: any) => Number.isFinite(value))
+  ) {
+    userCoords = undefined;
   }
 
   let totalShippingFee = 0;
@@ -111,7 +169,9 @@ const getCartByUser = async (currentUserEmail: string, query: Record<string, any
       });
 
       // Calculate total shipping fee
-      totalShippingFee = Object.values(storeShippingFees).reduce((acc, fee) => acc + fee, 0);
+      totalShippingFee = Number(
+        Object.values(storeShippingFees).reduce((acc, fee) => acc + fee, 0).toFixed(2),
+      );
     } catch (error: any) {
       throw new AppError(500, error.message || "Error retrieving cart!");
     }
@@ -140,71 +200,68 @@ const getCartByUser = async (currentUserEmail: string, query: Record<string, any
   return { result: cartWithShippingFee, totalShippingFee };
 };
 
-const increaseQuantity = async (cartId: string) => {
-  const cart: any = await CartModel.findById(cartId).populate("product", "price");
-  if (!cart) throw new AppError(404, "Invalid cart id");
-  const product = await ProductModel.findById(cart.product);
+const increaseQuantity = async (cartId: string, currentUserEmail: string) => {
+  const cart = await getOwnCart(cartId, currentUserEmail);
+  const product = await ProductModel.findOne({ _id: cart.product, is_deleted: false });
   if (!product) throw new AppError(404, "Invalid product id");
-  if (product.quantity === 0) throw new AppError(400, "Product is out of stock");
-  cart.quantity += 1;
-  cart.subtotal += cart.product.price;
   const session = await mongoose.startSession();
 
   try {
-    session.startTransaction()
+    session.startTransaction();
+    await reserveStock(product._id, 1, session);
+    cart.quantity += 1;
+    cart.subtotal = Number((product.price * cart.quantity).toFixed(2));
     const result = await cart.save({ session });
-    await product.updateOne({ $inc: { quantity: -1 } }, { session });
     await session.commitTransaction();
     return result;
   } catch (error: any) {
     await session.abortTransaction();
-    throw new AppError(500, error.message || "Error creating cart!");
+    if (error instanceof AppError) throw error;
+    throw new AppError(500, error.message || "Error updating cart!");
   } finally {
     session.endSession();
   }
 }
 
-const decreaseQuantity = async (cartId: string) => {
-  const cart: any = await CartModel.findById(cartId).populate("product", "price");
-  if (!cart) throw new AppError(404, "Invalid cart id");
+const decreaseQuantity = async (cartId: string, currentUserEmail: string) => {
+  const cart = await getOwnCart(cartId, currentUserEmail);
   const product = await ProductModel.findById(cart.product);
-  if (!product) throw new AppError(404, "Invalid product id");
-  cart.quantity -= 1;
-  cart.subtotal -= cart.product.price;
   const session = await mongoose.startSession();
 
   try {
-    session.startTransaction()
-    let result
-    if (cart.quantity === 0) {
+    session.startTransaction();
+    let result;
+    if (cart.quantity <= 1) {
       result = await cart.deleteOne({ session });
     } else {
+      cart.quantity -= 1;
+      cart.subtotal = Number(((product?.price || 0) * cart.quantity).toFixed(2));
       result = await cart.save({ session });
     }
-    await product.updateOne({ $inc: { quantity: 1 } }, { session });
+    await ProductModel.updateOne({ _id: cart.product }, { $inc: { quantity: 1 } }, { session });
     await session.commitTransaction();
-    return result
+    return result;
   } catch (error: any) {
     await session.abortTransaction();
-    throw new AppError(500, error.message || "Error creating cart!");
+    if (error instanceof AppError) throw error;
+    throw new AppError(500, error.message || "Error updating cart!");
   } finally {
     session.endSession();
   }
 }
 
-const deleteCart = async (cartId: string) => {
-  const cart = await CartModel.findById(cartId);
-  if (!cart) throw new AppError(404, "Invalid cart id");
-  const product = await ProductModel.findById(cart.product);
-  if (!product) throw new AppError(404, "Invalid product id");
+const deleteCart = async (cartId: string, currentUserEmail: string) => {
+  const cart = await getOwnCart(cartId, currentUserEmail);
   const session = await mongoose.startSession();
   try {
     session.startTransaction();
     await cart.deleteOne({ session });
-    await product.updateOne({ $inc: { quantity: cart.quantity } }, { session });
+    // give the reserved stock back
+    await ProductModel.updateOne({ _id: cart.product }, { $inc: { quantity: cart.quantity } }, { session });
     await session.commitTransaction();
   } catch (error: any) {
     await session.abortTransaction();
+    if (error instanceof AppError) throw error;
     throw new AppError(500, error.message || "Error deleting cart!");
   } finally {
     session.endSession();

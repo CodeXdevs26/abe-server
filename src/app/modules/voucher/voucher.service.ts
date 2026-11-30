@@ -43,13 +43,11 @@ const createVoucherForOrder = async (order: any) => {
 const getUserVouchers = async (userEmail: string) => {
   const user = await UserModel.findOne({ email: userEmail, is_deleted: false });
   if (!user) throw new AppError(404, "User not found");
-  console.log("user", user);
   const orders = await OrderModel.find({
     customer: user._id,
     fulfillment_type: "dine_in",
     payment_status: "paid",
   });
-  console.log("orders, ", orders);
   const vouchers = await VoucherModel.find({
     order: { $in: orders.map((o: any) => o._id) },
     is_deleted: false,
@@ -64,7 +62,6 @@ const getUserVouchers = async (userEmail: string) => {
       },
     })
     .sort({ createdAt: -1 });
-  console.log("vouchers, ", vouchers);
   return vouchers.map((v: any) => ({
     ...v.toObject(),
     order: v.order || null,
@@ -86,7 +83,6 @@ const getVendorVouchers = async (
     fulfillment_type: "dine_in",
     payment_status: "paid",
     status: "received",
-    is_deleted: false,
   }).select("_id");
 
   const orderIds = orders.map((o: any) => o._id);
@@ -168,9 +164,19 @@ const validateVoucher = async (code: string, vendorEmail?: string) => {
     }
   }
 
-  voucher.status = "used";
-  voucher.used_at = new Date();
-  await voucher.save();
+  if (order?.payment_status !== "paid" || order?.status === "canceled") {
+    throw new AppError(400, "This voucher's order has not been paid");
+  }
+
+  // Claim the voucher atomically so two scans cannot both succeed
+  const claimed = await VoucherModel.findOneAndUpdate(
+    { _id: voucher._id, status: "generated" },
+    { status: "used", used_at: new Date() },
+    { new: true },
+  );
+  if (!claimed) throw new AppError(400, "Voucher already used");
+  voucher.status = claimed.status;
+  voucher.used_at = claimed.used_at;
 
   order.status = "delivered";
   await order.save();

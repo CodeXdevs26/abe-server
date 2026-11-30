@@ -4,9 +4,14 @@ class QueryBuilder<T> {
   public queryModel: Query<T[], T>;
   public query: Record<string, any>;
 
+  // Fields the service already constrained (owner, store, is_deleted, ...).
+  // Query params must never be able to override them.
+  private lockedFields: string[];
+
   constructor(queryModel: Query<T[], T>, query: Record<string, any>) {
     this.queryModel = queryModel;
     this.query = query;
+    this.lockedFields = Object.keys(queryModel.getFilter() || {});
   }
 
   search(searchAbleFields: string[]) {
@@ -37,6 +42,7 @@ class QueryBuilder<T> {
       'populatedFields',
     ];
     excludeFields.forEach(field => delete queryObject[field]);
+    this.lockedFields.forEach(field => delete queryObject[field]);
     // Security: block NoSQL operator injection (e.g. ?field[$ne]=x, $where) from query params
     Object.keys(queryObject).forEach(key => {
       const value = queryObject[key];
@@ -59,8 +65,8 @@ class QueryBuilder<T> {
   }
 
   paginate() {
-    const limit = Number(this?.query?.limit) || 10;
-    const page = Number(this?.query?.page) || 1;
+    const limit = Math.max(1, Math.floor(Number(this?.query?.limit)) || 10);
+    const page = Math.max(1, Math.floor(Number(this?.query?.page)) || 1);
     const skip = (page - 1) * limit;
 
     this.queryModel = this.queryModel.skip(skip).limit(limit);
@@ -69,7 +75,7 @@ class QueryBuilder<T> {
 
   selectFields() {
     const fields =
-      (this?.query?.fields as string)?.split(',')?.join(' ') || '-__V';
+      (this?.query?.fields as string)?.split(',')?.join(' ') || '-__v';
     this.queryModel = this.queryModel.select(fields);
 
     return this;

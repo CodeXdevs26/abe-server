@@ -4,12 +4,8 @@ import { model, Schema, Types } from "mongoose"; import { TShipping } from "./sh
 const shippingSchema = new Schema<TShipping>({
   user: { type: Types.ObjectId, required: true, ref: 'User', trim: true },
   name: { type: String, required: true, trim: true },
-  email: {
-    type: String, required: true, trim: true
-  },
-  phone: {
-    type: String, required: true, trim: true,
-  },
+  email: { type: String, default: null, trim: true },
+  phone: { type: String, default: null, trim: true },
   company_name: { type: String, default: null, trim: true },
   street_address: { type: String, default: null, trim: true },
   country: { type: String, default: null, trim: true },

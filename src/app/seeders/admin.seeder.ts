@@ -14,6 +14,12 @@ const MIN_PASSWORD_LENGTH = 12;
  */
 export const seedAdmin = async (): Promise<void> => {
   const password = process.env.ADMIN_PASSWORD;
+
+  // On a fresh database Mongoose is still creating the collections and indexes
+  // in the background; a transaction started meanwhile fails to get the
+  // collection lock. Wait for both models to finish initialising first.
+  await Promise.all([AdminModel.init(), AuthModel.init()]);
+
   const session = await mongoose.startSession();
 
   try {
@@ -29,6 +35,14 @@ export const seedAdmin = async (): Promise<void> => {
     ]);
 
     if (admin && auth) {
+      // Repair admins seeded before the verified flag was set (they could not log in)
+      if (!auth.is_email_verified) {
+        await AuthModel.updateOne(
+          { _id: auth._id },
+          { is_email_verified: true },
+          { session },
+        );
+      }
       await session.commitTransaction();
       return;
     }
@@ -53,6 +67,8 @@ export const seedAdmin = async (): Promise<void> => {
           password: hashedPassword,
           role: "admin",
           is_approved: true,
+          // The seeded admin has no inbox flow, and login rejects unverified accounts
+          is_email_verified: true,
         },
       ],
       { session },

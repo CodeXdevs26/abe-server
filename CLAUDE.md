@@ -69,6 +69,8 @@ Both webhooks are mounted in `src/app.ts` with `express.raw` **before** `express
 
 `origin/main` was once force-pushed with a forged malware commit. It added a hidden loader in an `init` file, prefixed npm scripts with `node init`, and hid a blockchain-fetched `new Function(...)` payload behind whitespace padding on one line of `src/server.ts`. The repo has since been restored. Local tag `malware-evidence-2940f65` keeps the bad commit for reference.
 
+**Reinfection (found 2026-11-30):** commits 291a9dc and cd681e8 reached `origin/main` as a normal fast-forward, not a forced push. Their messages claim malware removal, but they re-added `init` and the `node init` script prefixes. Commit a55f891 restored the clean tree, and the merge 9e6d5ba brought in the S3 change. Local tag `malware-evidence-cd681e8` keeps the bad commit for reference. An older commit, f5085fb, also tracked `.env` (it contains `AUTH_API_KEY`), so that key is in public history and must be rotated. Commit messages can lie: always diff the tree.
+
 **Before pulling or merging remote changes:**
 1. Check the `git fetch` output for `(forced update)`.
 2. Diff the incoming changes.

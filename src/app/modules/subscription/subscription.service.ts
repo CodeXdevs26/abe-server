@@ -164,7 +164,6 @@ const createCheckoutSession = async (
   }
 
   const successUrlBase = config.subscription_success_url;
-  console.log("successUrlBase", successUrlBase);
   if (!successUrlBase) {
     throw new AppError(
       500,
@@ -339,7 +338,8 @@ const handleWebhook = async (body: Buffer, signature?: string | string[]) => {
 
   // Security: always verify the Stripe signature. Never trust unsigned payloads.
   if (!config.stripe_webhook_secret || !signature) {
-    throw new Error(
+    throw new AppError(
+      400,
       "Stripe webhook rejected: missing STRIPE_WEBHOOK_SECRET or stripe-signature header",
     );
   }

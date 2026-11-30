@@ -12,6 +12,7 @@ const getConversationRoom = (conversationId: string) =>
 const attachChatHandlers = (io: Server, socket: Socket) => {
   socket.on("chat:join-room", async (payload: { conversationId: string }) => {
     try {
+      if (!payload?.conversationId) throw new Error("conversationId is required");
       const conversation = await chatServices.getConversationForParticipant(
         payload.conversationId,
         socket.data.user.email,
@@ -32,18 +33,26 @@ const attachChatHandlers = (io: Server, socket: Socket) => {
   });
 
   socket.on("chat:leave-room", async (payload: { conversationId: string }) => {
-    const room = getConversationRoom(payload.conversationId);
-    await socket.leave(room);
-    socket.emit("chat:left-room", {
-      conversationId: payload.conversationId,
-      room,
-    });
+    try {
+      if (!payload?.conversationId) throw new Error("conversationId is required");
+      const room = getConversationRoom(payload.conversationId);
+      await socket.leave(room);
+      socket.emit("chat:left-room", {
+        conversationId: payload.conversationId,
+        room,
+      });
+    } catch (error: any) {
+      socket.emit("chat:error", {
+        message: error.message || "Failed to leave room",
+      });
+    }
   });
 
   socket.on(
     "chat:send-message",
     async (payload: { conversationId: string; text: string }) => {
       try {
+        if (!payload?.conversationId) throw new Error("conversationId is required");
         const result = await chatServices.createMessage(
           payload.conversationId,
           socket.data.user.email,
@@ -83,6 +92,7 @@ const attachChatHandlers = (io: Server, socket: Socket) => {
     "chat:mark-as-read",
     async (payload: { conversationId: string }) => {
       try {
+        if (!payload?.conversationId) throw new Error("conversationId is required");
         const conversation = await chatServices.markConversationAsRead(
           payload.conversationId,
           socket.data.user.email,
@@ -113,11 +123,13 @@ const attachChatHandlers = (io: Server, socket: Socket) => {
 export const registerChatSocket = (io: Server) => {
   io.use(async (socket, next) => {
     try {
+      // `auth.token` is accepted too: browsers cannot set socket headers
       const token =
-        socket.handshake.auth.authorization ||
+        socket.handshake.auth?.authorization ||
+        socket.handshake.auth?.token ||
         socket.handshake.headers.authorization;
 
-      if (!token) {
+      if (!token || typeof token !== "string") {
         return next(new Error("Unauthorized"));
       }
 

@@ -102,6 +102,25 @@ const buildEarningResponse = async (
     SettlementModel.countDocuments(filter),
   ]);
 
+  // All-time totals, so clients do not have to add up a single page
+  const netField = role === "vendor" ? "$vendor_net" : "$rider_net";
+  const feeField =
+    role === "vendor" ? "$platform_order_commission" : "$rider_commission";
+  const [totals] = await SettlementModel.aggregate([
+    { $match: filter },
+    {
+      $group: {
+        _id: null,
+        total_amount: { $sum: netField },
+        total_company_fee: { $sum: feeField },
+      },
+    },
+  ]);
+  const summary = {
+    total_amount: roundMoney(totals?.total_amount || 0),
+    total_company_fee: roundMoney(totals?.total_company_fee || 0),
+  };
+
   const data = settlements.map((settlement: any) => {
     const payer = settlement.customer || {};
 
@@ -123,6 +142,7 @@ const buildEarningResponse = async (
 
   return {
     data,
+    summary,
     meta: {
       total,
       page,
@@ -575,6 +595,7 @@ const getBrokerEarnings = async (email: string, query: Record<string, any>) => {
   if (!vendorEmails.length) {
     return {
       data: [],
+      summary: { total_amount: 0, total_company_fee: 0 },
       meta: {
         total: 0,
         page: Number(query.page) || 1,
@@ -638,6 +659,10 @@ const getBrokerEarnings = async (email: string, query: Record<string, any>) => {
 
   return {
     data,
+    summary: {
+      total_amount: roundMoney(brokerAmount * total),
+      total_company_fee: roundMoney(companyFee * total),
+    },
     meta: {
       total,
       page,

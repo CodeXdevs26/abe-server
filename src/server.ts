@@ -74,9 +74,10 @@ const shutdown = (exitCode: number) => {
   server.close(() => process.exit(exitCode));
 };
 
+// Log and keep serving: one failed background task (an email, a socket
+// handler) must not take the whole API down for every user.
 process.on("unhandledRejection", (error) => {
   console.error("Unhandled Rejection:", error);
-  shutdown(1);
 });
 
 process.on("uncaughtException", (error) => {

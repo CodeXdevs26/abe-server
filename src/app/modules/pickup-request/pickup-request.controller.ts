@@ -27,9 +27,11 @@ const getStatusFromRequestBody = (body: any) => {
   return undefined;
 };
 
-const createPickupRequest = handleAsyncRequest(async (req, res) => {
-  const payload = req.body;
-  const result = await pickupRequestService.createPickupRequest(payload);
+const createPickupRequest = handleAsyncRequest(async (req: any, res) => {
+  const result = await pickupRequestService.createPickupRequest(
+    { order: req.body.order } as any,
+    req.user.email,
+  );
   successResponse(res, {
     message: "Pickup request created successfully!",
     data: result,

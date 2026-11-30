@@ -34,6 +34,7 @@ export type TOrder = {
   first_responder_discount_percentage?: number;
   reward_points_discount_percentage?: number;
   applied_discount_percentage?: number;
+  reward_points_redeemed?: number;
   stripe_checkout_session_id?: string | null;
   createdAt?: Date;
   updatedAt?: Date;

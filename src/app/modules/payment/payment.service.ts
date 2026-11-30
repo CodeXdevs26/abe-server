@@ -4,20 +4,20 @@ import config from "../../config";
 import UserModel from "../user/user.model";
 import mongoose from "mongoose";
 import { AppError } from "../../classes/appError";
-import { generateOrderId } from "../../utils/orderIdGenerator";
-import { TOrder, TOrderItem } from "../order/order.interface";
-import { BillingModel } from "../billing/billing.model";
-import { ShippingModel } from "../shipping/shipping.model";
 import OrderModel from "../order/order.model";
-import { CartModel } from "../cart/cart.model";
+import {
+  createOrdersFromCheckout,
+  finalizePlacedOrders,
+  priceCheckout,
+  TCheckoutPayload,
+  TPricedCheckout,
+} from "../order/order.checkout";
 import { generateTransactionId } from "../../utils/transactionIdGenerator";
 import { PaymentModel } from "./payment.model";
 import VendorModel from "../vendor/vendor.model";
-import voucherServices from "../voucher/voucher.service";
 import settlementServices from "../settlement/settlement.service";
 import RiderModel from "../rider/rider.model";
 import { chatServices } from "../chat/chat.service";
-import firstResponderDiscountServices from "../first-responder-discount/first-responder-discount.service";
 
 // Initialize the Stripe client
 const stripe = new Stripe(config.stripe_secret_key as string, {
@@ -75,27 +75,23 @@ const syncConnectedAccountStatus = async (account: Stripe.Account) => {
 
 const buildCheckoutIdempotencyKey = (
   email: string,
-  payload: TOrder & { isWeb?: boolean },
+  payload: TCheckoutPayload & { isWeb?: boolean },
+  pricing: TPricedCheckout,
 ) => {
   const bucket = Math.floor(Date.now() / 10000);
   const normalizedPayload = {
-    fulfillment_type: payload.fulfillment_type || "delivery",
-    payment_method: payload.payment_method,
+    fulfillment_type: pricing.fulfillment_type,
     pointsToRedeem: payload.pointsToRedeem || 0,
     billing_address: payload.billing_address || null,
     shipping_address: payload.shipping_address || null,
-    items: [...(payload.items || [])]
-      .map((item: any) => ({
-        product: item.product,
-        store: item.store,
-        quantity: item.quantity,
-        amount: item.amount,
-        shipping_fee: item.shipping_fee || 0,
-        discount: item.discount || 0,
-      }))
-      .sort((a, b) =>
-        `${a.store}-${a.product}`.localeCompare(`${b.store}-${b.product}`),
-      ),
+    isWeb: !!payload.isWeb,
+    orders: pricing.storeOrders.map((order) => ({
+      store: order.store.toString(),
+      total: order.total,
+      items: order.items
+        .map((item) => `${item.product}:${item.quantity}:${item.amountCents}`)
+        .sort(),
+    })),
   };
 
   return crypto
@@ -134,441 +130,230 @@ const createCustomerVendorChatsForStores = async (
 };
 
 const createPaymentSession = async (
-  { isWeb, ...payload }: TOrder & { isWeb: boolean },
+  { isWeb, ...payload }: TCheckoutPayload & { isWeb?: boolean },
   email: string,
 ) => {
   const user = await UserModel.findOne({ email, is_deleted: false });
   if (!user) throw new AppError(404, "No current user found!");
 
-  const fulfillment_type = payload.fulfillment_type || "delivery";
-  const isPickupOrDineIn =
-    fulfillment_type === "pickup" || fulfillment_type === "dine_in";
-  const isDelivery = !isPickupOrDineIn;
-  const shippingAddressPayload: any = payload.shipping_address;
+  // Prices, stores, delivery fee and discounts all come from the database
+  const pricing = await priceCheckout(user, payload);
 
-  if (isDelivery && !shippingAddressPayload?.address) {
-    const hasStructuredShippingAddress = !!(
-      shippingAddressPayload?.country ||
-      shippingAddressPayload?.state ||
-      shippingAddressPayload?.city ||
-      shippingAddressPayload?.zip_code ||
-      shippingAddressPayload?.street_address ||
-      shippingAddressPayload?.house_no
+  const lineItems: Stripe.Checkout.SessionCreateParams.LineItem[] =
+    pricing.storeOrders.flatMap((order) =>
+      order.items.map((item) => ({
+        price_data: {
+          currency: "usd",
+          product_data: { name: item.name },
+          unit_amount: item.amountCents,
+        },
+        quantity: item.quantity,
+      })),
     );
 
-    if (!hasStructuredShippingAddress) {
-      throw new AppError(
-        400,
-        "Shipping address is required for delivery orders",
-      );
-    }
-  }
-
-  if (
-    isDelivery &&
-    (typeof shippingAddressPayload?.location_coordinates?.latitude !==
-      "number" ||
-      typeof shippingAddressPayload?.location_coordinates?.longitude !==
-        "number")
-  ) {
-    throw new AppError(
-      400,
-      "Shipping address coordinates are required for delivery orders",
-    );
-  }
-
-  const firstResponderDiscountPercentage =
-    await firstResponderDiscountServices.getFirstResponderDiscountPercentage(
-      user,
-    );
-  let rewardPointsDiscountPercentage = 0;
-  const pointsToRedeem = payload.pointsToRedeem || 0;
-  let pointsNeeded = 0;
-
-  if (pointsToRedeem > 0) {
-    if (pointsToRedeem >= 2000) {
-      rewardPointsDiscountPercentage = 0.2;
-      pointsNeeded = 2000;
-    } else if (pointsToRedeem >= 1000) {
-      rewardPointsDiscountPercentage = 0.1;
-      pointsNeeded = 1000;
-    } else if (pointsToRedeem >= 500) {
-      rewardPointsDiscountPercentage = 0.05;
-      pointsNeeded = 500;
-    } else if (pointsToRedeem >= 100) {
-      rewardPointsDiscountPercentage = 0.01;
-      pointsNeeded = 100;
-    }
-
-    if (rewardPointsDiscountPercentage > 0) {
-      const now = new Date();
-      const validPoints =
-        user.rewardPoints?.filter(
-          (p) => p.expiresAt > now && p.remainingPoints > 0,
-        ) || [];
-      const totalValidPoints = validPoints.reduce(
-        (sum, p) => sum + p.remainingPoints,
-        0,
-      );
-
-      if (totalValidPoints < pointsNeeded) {
-        throw new AppError(
-          400,
-          "Not enough valid reward points to redeem this tier.",
-        );
-      }
-    }
-  }
-
-  const appliedDiscountPercentage = Math.max(
-    firstResponderDiscountPercentage,
-    rewardPointsDiscountPercentage,
-  );
-
-  const lineItems = payload?.items?.map((item: any) => ({
-    price_data: {
-      currency: "usd",
-      product_data: {
-        name: item.name,
-      },
-      unit_amount: (
-        Number(item?.amount) *
-        (1 - appliedDiscountPercentage) *
-        100
-      ).toFixed(0),
-    },
-    quantity: item.quantity,
-  })) as any;
-
-  const groupedItems = payload.items.reduce(
-    (acc, item: any) => {
-      const storeId = item.store.toString();
-
-      if (!acc[storeId]) {
-        acc[storeId] = [];
-      }
-      acc[storeId].push(item);
-
-      return acc;
-    },
-    {} as Record<string, TOrderItem[]>,
-  );
-
-  const allStoreItems = Object.values(groupedItems);
-
-  const uniqueStoreShippingFees = allStoreItems.map((subArray) => subArray[0]);
-  const totalShippingFee = isPickupOrDineIn
-    ? 0
-    : Number(
-        uniqueStoreShippingFees.reduce(
-          (sum, item: any) => sum + (item.shipping_fee || 0),
-          0,
-        ),
-      )?.toFixed(2);
-
-  if (!isPickupOrDineIn && totalShippingFee && Number(totalShippingFee) > 0) {
+  if (pricing.totalShippingFee > 0) {
     lineItems.push({
       price_data: {
         currency: "usd",
-        product_data: {
-          name: "Shipping Fee",
-        },
-        unit_amount: (Number(totalShippingFee) * 100).toFixed(0),
+        product_data: { name: "Shipping Fee" },
+        unit_amount: Math.round(pricing.totalShippingFee * 100),
       },
       quantity: 1,
     });
   }
 
-  const billingData = payload.billing_address
-    ? { ...payload.billing_address, user: user._id }
-    : undefined;
-  let shippingData = {};
-  if (payload.shipping_address) {
-    shippingData = { ...payload.shipping_address, user: user._id };
-  } else if (!isPickupOrDineIn && billingData) {
-    shippingData = { ...billingData };
+  let paymentSession: Stripe.Checkout.Session;
+  try {
+    paymentSession = await stripe.checkout.sessions.create(
+      {
+        payment_method_types: ["card"],
+        mode: "payment",
+        line_items: lineItems,
+        customer_email: email,
+        success_url: `${config.payment_success_url}?session_id={CHECKOUT_SESSION_ID}&isWeb=${!!isWeb}`,
+        cancel_url: config.payment_cancel_url,
+      },
+      {
+        idempotencyKey: buildCheckoutIdempotencyKey(
+          email,
+          { ...payload, isWeb },
+          pricing,
+        ),
+      },
+    );
+  } catch (error: any) {
+    if (error?.type === "StripeInvalidRequestError") {
+      throw new AppError(400, error.message || "Payment could not be started");
+    }
+    throw error;
   }
-
-  const checkoutIdempotencyKey = buildCheckoutIdempotencyKey(email, {
-    ...payload,
-    isWeb,
-  });
-
-  const paymentSession = await stripe.checkout.sessions.create(
-    {
-      payment_method_types: ["card"],
-      mode: "payment",
-      line_items: lineItems,
-      customer_email: email,
-      success_url: `${config.payment_success_url}?session_id={CHECKOUT_SESSION_ID}&isWeb=${isWeb}`,
-      cancel_url: config.payment_cancel_url,
-    },
-    {
-      idempotencyKey: checkoutIdempotencyKey,
-    },
-  );
 
   if (!paymentSession?.url || !paymentSession?.id) {
     throw new AppError(500, "Error creating payment session");
   }
 
-  const existingOrder = await OrderModel.findOne({
-    stripe_checkout_session_id: paymentSession.id,
-  }).select("_id");
+  const findExistingOrderIds = async () =>
+    (
+      await OrderModel.find({
+        stripe_checkout_session_id: paymentSession.id,
+      }).select("_id")
+    ).map((order) => order._id.toString());
 
-  if (existingOrder) {
-    return { url: paymentSession.url };
+  // The same checkout submitted twice returns the same Stripe session
+  const existingOrderIds = await findExistingOrderIds();
+  if (existingOrderIds.length) {
+    return { url: paymentSession.url, orderIds: existingOrderIds };
   }
 
   const session = await mongoose.startSession();
+  let orderIds: string[] = [];
 
   try {
     session.startTransaction();
 
-    if (billingData) {
-      const billingAddress = await BillingModel.findOne({ user: user._id });
-      if (billingAddress) {
-        const newBillingAddress = await BillingModel.findOneAndUpdate(
-          { user: user._id },
-          billingData,
-          { session, new: true },
-        );
-        payload.billing_address = newBillingAddress?._id as any;
-      } else {
-        const newBillingAddress = await BillingModel.create([billingData], {
-          session,
-        });
-        payload.billing_address = newBillingAddress[0]._id;
-      }
-    }
-
-    if (!isPickupOrDineIn) {
-      const shippingAddress = await ShippingModel.findOne({ user: user._id });
-
-      if (shippingAddress) {
-        const newShippingAddress = await ShippingModel.findOneAndUpdate(
-          { user: user._id },
-          shippingData,
-          { session, new: true },
-        );
-        payload.shipping_address = newShippingAddress?._id as any;
-      } else {
-        const newShippingAddress = await ShippingModel.create([shippingData], {
-          session,
-        });
-        payload.shipping_address = newShippingAddress[0]?._id;
-      }
-    }
-
-    payload.customer = user._id;
-
-    if (rewardPointsDiscountPercentage > 0) {
-      const now = new Date();
-      const validPoints =
-        user.rewardPoints?.filter(
-          (p) => p.expiresAt > now && p.remainingPoints > 0,
-        ) || [];
-      let pointsToDeduct = pointsNeeded;
-      validPoints.sort(
-        (a, b) =>
-          new Date(a.expiresAt).getTime() - new Date(b.expiresAt).getTime(),
-      );
-      for (const p of validPoints) {
-        if (pointsToDeduct <= 0) break;
-        if (p.remainingPoints >= pointsToDeduct) {
-          p.remainingPoints -= pointsToDeduct;
-          pointsToDeduct = 0;
-        } else {
-          pointsToDeduct -= p.remainingPoints;
-          p.remainingPoints = 0;
-        }
-      }
-      await user.save({ session });
-    }
-
-    for (const distinctStoreItems of allStoreItems) {
-      const items = distinctStoreItems?.map((item) => ({
-        product: item.product,
-        quantity: item.quantity,
-        discount: item.discount,
-      }));
-      payload.items = items;
-
-      payload.store = (distinctStoreItems[0] as any).store;
-      payload.order_id = generateOrderId();
-      const shipping_fee = isPickupOrDineIn
-        ? 0
-        : (distinctStoreItems[0] as any).shipping_fee;
-
-      let subtotal = distinctStoreItems.reduce(
-        (sum: any, item: any) => sum + item.amount * item.quantity,
-        0,
-      );
-      if (appliedDiscountPercentage > 0) {
-        subtotal = subtotal * (1 - appliedDiscountPercentage);
-      }
-
-      payload.total = subtotal + shipping_fee;
-      payload.subtotal = subtotal;
-      payload.shipping_fee = shipping_fee;
-      payload.fulfillment_type = fulfillment_type || "delivery";
-      payload.first_responder_type = user.first_responder_type || null;
-      payload.first_responder_discount_percentage =
-        firstResponderDiscountPercentage;
-      payload.reward_points_discount_percentage =
-        rewardPointsDiscountPercentage;
-      payload.applied_discount_percentage = appliedDiscountPercentage;
-      payload.stripe_checkout_session_id = paymentSession.id;
-
-      const order = await OrderModel.create([payload], { session });
-
-      // Keep existing behavior for now.
-      if (fulfillment_type === "dine_in") {
-        const voucher = await voucherServices.createVoucherForOrder(order[0]);
-        await OrderModel.findByIdAndUpdate(
-          order[0]._id,
-          { voucher: voucher._id },
-          { session },
-        );
-      }
-
-      for (const item of distinctStoreItems) {
-        await CartModel.findOneAndDelete(
-          { user: user._id, product: item.product },
-          { session },
-        );
-      }
-    }
+    // Orders stay "pending" until Stripe confirms the payment. The cart and
+    // reward points are only touched then (see handlePaymentSuccess).
+    const orders = await createOrdersFromCheckout(user, payload, pricing, {
+      session,
+      payment_method: "stripe",
+      payment_status: "pending",
+      stripe_checkout_session_id: paymentSession.id,
+    });
+    orderIds = orders.map((order) => order._id.toString());
 
     await session.commitTransaction();
   } catch (error: any) {
     await session.abortTransaction();
 
     if (error?.code === 11000) {
-      const existingOrder = await OrderModel.findOne({
-        stripe_checkout_session_id: paymentSession.id,
-      }).select("_id");
-
-      if (existingOrder) {
-        return { url: paymentSession.url };
-      }
+      const ids = await findExistingOrderIds();
+      if (ids.length) return { url: paymentSession.url, orderIds: ids };
     }
 
+    if (error instanceof AppError) throw error;
     throw new AppError(500, error.message || "Something went wrong");
   } finally {
     session.endSession();
   }
 
-  return { url: paymentSession.url };
+  return { url: paymentSession.url, orderIds };
 };
 
 const handlePaymentSuccess = async (query: Record<string, any>) => {
-  const { session_id } = query;
-  const paymentSession = await stripe.checkout.sessions.retrieve(session_id);
+  const session_id = query?.session_id;
+  if (!session_id || typeof session_id !== "string") {
+    throw new AppError(400, "session_id is required");
+  }
+
+  let paymentSession: Stripe.Checkout.Session;
+  try {
+    paymentSession = await stripe.checkout.sessions.retrieve(session_id);
+  } catch {
+    throw new AppError(404, "Payment session not found");
+  }
+
   let orderIds: string[] = [];
   let settlementIds: string[] = [];
   let vendorTransferIds: string[] = [];
   let customerVendorChatStoreIds: any[] = [];
+  let customerEmail: string | null = null;
 
   if (paymentSession.payment_status === "paid") {
-    const user = await UserModel.findOne({
-      email: paymentSession?.customer_details?.email,
-      is_deleted: false,
-    });
-
-    const commonPaymentInfo = {
-      user: user?._id,
-      payment_date: new Date(),
-      payment_status: paymentSession.payment_status,
-      currency: paymentSession.currency,
-    };
-
     const session = await mongoose.startSession();
     try {
-      session.startTransaction();
+      // withTransaction retries when the Stripe webhook and the customer's
+      // redirect process the same session at the same moment
+      await session.withTransaction(async () => {
+        const orders = await OrderModel.find({
+          stripe_checkout_session_id: session_id,
+        }).session(session);
 
-      const orders = await OrderModel.find({
-        stripe_checkout_session_id: session_id,
-      }).session(session);
+        orderIds = orders.map((order) => order._id.toString());
+        customerVendorChatStoreIds = orders.map((order) => order.store);
+        if (!orders.length) return;
 
-      orderIds = orders.map((order) => order._id.toString());
-      customerVendorChatStoreIds = orders.map((order) => order.store);
+        const user = await UserModel.findOne({
+          _id: orders[0].customer,
+          is_deleted: false,
+        }).session(session);
+        customerEmail = user?.email || null;
 
-      const settlements = await settlementServices.createSettlementsForOrders(orders as any, {
-        session,
-        currency: paymentSession.currency || "usd",
-      });
-      settlementIds = settlements.map((settlement: any) =>
-        settlement._id.toString(),
-      );
+        const unpaidOrders = orders.filter(
+          (order) => order.payment_status !== "paid",
+        );
 
-      if (!orders.length) {
-        await session.commitTransaction();
-        return { paymentSession, orderIds, settlementIds, vendorTransferIds };
-      }
-
-      const unpaidOrders = orders.filter(
-        (order) => order.payment_status !== "paid",
-      );
-
-      if (unpaidOrders.length > 0) {
-        const storeTotals = new Map<string, number>();
-        for (const order of unpaidOrders) {
-          const storeId = order.store.toString();
-          storeTotals.set(storeId, (storeTotals.get(storeId) || 0) + order.total);
-        }
-
-        for (const [store, amount] of storeTotals.entries()) {
-          const transaction_id = generateTransactionId();
-          const paymentData = {
-            transaction_id,
-            store,
-            amount,
+        if (unpaidOrders.length > 0) {
+          const commonPaymentInfo = {
+            user: user?._id,
+            payment_date: new Date(),
+            payment_status: paymentSession.payment_status,
+            currency: paymentSession.currency,
           };
-          await PaymentModel.create([{ ...paymentData, ...commonPaymentInfo }], {
-            session,
-          });
-        }
 
-        for (const currentOrder of unpaidOrders) {
-          const order = await OrderModel.findByIdAndUpdate(
-            currentOrder._id,
-            { payment_status: "paid" },
-            { session, new: true },
-          );
+          const storeTotals = new Map<string, number>();
+          for (const order of unpaidOrders) {
+            const storeId = order.store.toString();
+            storeTotals.set(
+              storeId,
+              (storeTotals.get(storeId) || 0) + order.total,
+            );
+          }
 
-          if (order && order.fulfillment_type === "dine_in" && !order.voucher) {
-            const voucher = await voucherServices.createVoucherForOrder(order);
-            await OrderModel.findByIdAndUpdate(
-              currentOrder._id,
-              { voucher: voucher._id },
+          for (const [store, amount] of storeTotals.entries()) {
+            await PaymentModel.create(
+              [
+                {
+                  transaction_id: generateTransactionId(),
+                  store,
+                  amount,
+                  ...commonPaymentInfo,
+                },
+              ],
               { session },
             );
           }
-        }
 
-        if (user) {
-          const pointsEarned = Math.floor(
-            (paymentSession.amount_total || 0) / 100,
+          await OrderModel.updateMany(
+            { _id: { $in: unpaidOrders.map((order) => order._id) } },
+            { payment_status: "paid", status: "received" },
+            { session },
           );
-          if (pointsEarned > 0) {
-            const expiresAt = new Date();
-            expiresAt.setDate(expiresAt.getDate() + 30);
-            user.rewardPoints = user.rewardPoints || [];
-            user.rewardPoints.push({
-              points: pointsEarned,
-              remainingPoints: pointsEarned,
-              earnedAt: new Date(),
-              expiresAt,
-            });
-            await user.save({ session });
+          unpaidOrders.forEach((order) => {
+            order.payment_status = "paid";
+          });
+
+          await finalizePlacedOrders(user, unpaidOrders, session);
+
+          if (user) {
+            const pointsEarned = Math.floor(
+              (paymentSession.amount_total || 0) / 100,
+            );
+            if (pointsEarned > 0) {
+              const expiresAt = new Date();
+              expiresAt.setDate(expiresAt.getDate() + 30);
+              user.rewardPoints = user.rewardPoints || [];
+              user.rewardPoints.push({
+                points: pointsEarned,
+                remainingPoints: pointsEarned,
+                earnedAt: new Date(),
+                expiresAt,
+              });
+              await user.save({ session });
+            }
           }
         }
-      }
 
-      await session.commitTransaction();
+        const settlements =
+          await settlementServices.createSettlementsForOrders(orders as any, {
+            session,
+            currency: paymentSession.currency || "usd",
+          });
+        settlementIds = settlements.map((settlement: any) =>
+          settlement._id.toString(),
+        );
+      });
     } catch (error: any) {
-      await session.abortTransaction();
+      if (error instanceof AppError) throw error;
       throw new AppError(500, error.message || "Error creating payment");
     } finally {
       session.endSession();
@@ -590,23 +375,47 @@ const handlePaymentSuccess = async (query: Record<string, any>) => {
         .filter(Boolean);
     }
 
-    if (user && customerVendorChatStoreIds.length > 0) {
+    if (customerEmail && customerVendorChatStoreIds.length > 0) {
       await createCustomerVendorChatsForStores(
-        user.email,
+        customerEmail,
         customerVendorChatStoreIds,
       );
     }
   }
 
-  return { paymentSession, orderIds, settlementIds, vendorTransferIds };
+  // This endpoint is public (redirect target), so only non-sensitive
+  // session fields are returned.
+  return {
+    paid: paymentSession.payment_status === "paid",
+    paymentSession: {
+      id: paymentSession.id,
+      payment_status: paymentSession.payment_status,
+      amount_total: paymentSession.amount_total,
+      currency: paymentSession.currency,
+    },
+    orderIds,
+    settlementIds,
+    vendorTransferIds,
+  };
 };
+
+// A checkout that was never paid: cancel its pending orders so they do not
+// linger. Nothing was reserved or charged for them.
+const handleCheckoutExpired = async (sessionId: string) => {
+  await OrderModel.updateMany(
+    { stripe_checkout_session_id: sessionId, payment_status: "pending" },
+    { status: "canceled", payment_status: "unpaid" },
+  );
+};
+
 
 const handleWebhook = async (body: Buffer, signature?: string | string[]) => {
   let event: Stripe.Event;
 
   // Security: always verify the Stripe signature. Never trust unsigned payloads.
   if (!config.stripe_webhook_secret || !signature) {
-    throw new Error(
+    throw new AppError(
+      400,
       "Stripe webhook rejected: missing STRIPE_WEBHOOK_SECRET or stripe-signature header",
     );
   }
@@ -622,6 +431,12 @@ const handleWebhook = async (body: Buffer, signature?: string | string[]) => {
       if (session.mode === "payment" && session.payment_status === "paid") {
         await handlePaymentSuccess({ session_id: session.id });
       }
+      break;
+    }
+
+    case "checkout.session.expired": {
+      const session = event.data.object as Stripe.Checkout.Session;
+      await handleCheckoutExpired(session.id);
       break;
     }
 
@@ -674,8 +489,8 @@ const getEarningStats = async (query: Record<string, any> = {}) => {
   const totalEarning = totalEarningResult[0]?.total || 0;
   const todayEarning = todayEarningResult[0]?.total || 0;
 
-  const page = Number(query.page) || 1;
-  const limit = Number(query.limit) || 10;
+  const page = Math.max(1, Math.floor(Number(query.page)) || 1);
+  const limit = Math.min(100, Math.max(1, Math.floor(Number(query.limit)) || 10));
   const skip = (page - 1) * limit;
 
   const totalPayments = await PaymentModel.countDocuments({
@@ -709,6 +524,8 @@ const getEarningStats = async (query: Record<string, any> = {}) => {
       ? vendorMap.get(payment.store._id.toString())
       : null;
     return {
+      _id: payment._id,
+      transaction_id: payment.transaction_id,
       payerName: payment.user?.name || "",
       payerEmail: payment.user?.email || "",
       amount: payment.amount,

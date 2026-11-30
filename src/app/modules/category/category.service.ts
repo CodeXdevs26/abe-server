@@ -5,12 +5,13 @@ import { ProductModel } from "../product/product.model";
 import { TCategory } from "./category.interface";
 import CategoryModel from "./category.model";
 
-const createCategory = async (payload: TCategory, file: TFile) => {
+const createCategory = async (payload: TCategory, file?: TFile) => {
   const category = await CategoryModel.findOne({ name: payload.name });
   if (category) {
     throw new AppError(400, "Category already exists");
   }
-  payload.icon = await uploadToS3(file);
+  // Without an image the model's default icon is used
+  if (file) payload.icon = await uploadToS3(file);
   const result = await CategoryModel.create(payload);
   return result;
 };
@@ -31,11 +32,16 @@ const updateCategory = async (
   file?: TFile,
 ) => {
   const category = await CategoryModel.findById(_id);
-  if (!category) {
-    if (payload.icon) throw new AppError(404, "Category not found");
+  if (!category) throw new AppError(404, "Category not found");
+
+  if (payload.name && payload.name !== category.name) {
+    const duplicate = await CategoryModel.findOne({
+      name: payload.name,
+      _id: { $ne: category._id },
+    });
+    if (duplicate) throw new AppError(400, "Category already exists");
   }
 
-  console.log('file', file);
   if (file) payload.icon = await uploadToS3(file);
   const updateDoc = { ...payload };
   const result = await CategoryModel.findByIdAndUpdate(_id, updateDoc, {
@@ -43,7 +49,7 @@ const updateCategory = async (
   });
 
   // delete old image from s3 bucket
-  if (result && payload.icon && category?.icon) {
+  if (result && file && category.icon) {
     await deleteFromS3(category.icon);
   }
 

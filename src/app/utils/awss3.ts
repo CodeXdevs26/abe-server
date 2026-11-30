@@ -31,8 +31,17 @@ export const uploadWithMulter = multer({
   storage: memoryStorage(),
 });
 
+// Temporary: the bucket has no public read access, so uploaded files can't be
+// served. Until it does, every upload returns this placeholder image instead.
+// Set USE_PLACEHOLDER_UPLOAD to false to restore real uploads.
+const USE_PLACEHOLDER_UPLOAD = true;
+const PLACEHOLDER_UPLOAD_URL =
+  "https://consultz.lon1.digitaloceanspaces.com/images/man-portrait-1796012358632-17omxk.jpg";
+
 //upload a single file
 export const uploadToS3 = async (file: TFile): Promise<string> => {
+  if (USE_PLACEHOLDER_UPLOAD) return PLACEHOLDER_UPLOAD_URL;
+
   const fileName = `discount-me/${Date.now()}-${file.originalname}`;
 
   const command = new PutObjectCommand({

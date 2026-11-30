@@ -1,6 +1,4 @@
-# CLAUDE.md
-
-This file provides guidance to Claude Code (claude.ai/code) when working with code in this repository.
+# Discount Me backend
 
 ## Project
 
@@ -35,7 +33,7 @@ npm run seed       # run DB seeders standalone (seed:prod uses dist/)
 - **Errors:** throw `classes/appError.AppError(status, msg)`. `middlewares/globalErrorHandler.ts` formats Zod, Mongoose, duplicate-key and JWT errors.
 
 **Route middleware order:** `authVerify([...roles])`, then `requireActiveSubscription([...roles])`, then `uploadWithMulter` (`utils/awss3.ts`, multer-s3), then `validate(schema, { formData })`.
-- `validate` with `formData: true` expects multipart requests to carry a JSON string in the `data` field. It replaces `req.body` with the parsed result.
+- `validate` with `formData: true` reads the JSON string in the multipart `data` field, or the plain body when `data` is missing. Either way the body is validated and `req.body` is replaced with the parsed result, so unknown keys never reach a service.
 - Without `formData`, `validate` checks the body but leaves `req.body` unchanged.
 
 **Identity model:** there are two layers.
@@ -47,21 +45,27 @@ npm run seed       # run DB seeders standalone (seed:prod uses dist/)
 **Paid features:** vendors, riders and brokers need an active Stripe subscription or a free trial to use gated routes (`requireActiveSubscription`).
 
 **Money flow:**
-1. **Checkout:** `payment.service` creates the Stripe Checkout session.
-2. **Order creation:** the Stripe webhook `checkout.session.completed` creates the orders and calls `settlementServices.createSettlementsForOrders`. Commission percentages come from env through `config`.
-3. **Vendor payout:** the vendor's share goes out as a Stripe Connect transfer (`transferVendorSettlements`).
-4. **Rider payout:** the rider's share is transferred when the pickup request completes (`pickup-request.service` calls `transferRiderSettlementByOrder`).
-5. **Transfer status:** `transfer.*` and `account.updated` webhook events sync transfer and Connect status.
-6. **Subscriptions:** `subscription.service` has its own webhook for subscriptions and invoices.
+1. **Pricing:** `modules/order/order.checkout.ts` is the only place an order is priced. `priceCheckout` reads prices, discounts and the store from the database, works out shipping ($2 per mile from the store, delivery only) and the customer discount (the larger of first-responder and reward tier). Amounts sent by the client are ignored.
+2. **Cash orders:** `POST /orders` creates the orders (`payment_method: cash`, `unpaid`) and runs `finalizePlacedOrders` (empties the cart, dine-in voucher, delivery request, reward points).
+3. **Card orders:** `POST /payments/create-payment-session` creates `pending` orders and a Stripe Checkout session and returns `{ url, orderIds }`. Nothing is consumed yet. `GET /payments/handle-payment-success?session_id=` or the `checkout.session.completed` webhook marks them paid, runs `finalizePlacedOrders` and `settlementServices.createSettlementsForOrders`; both paths are safe to repeat. `checkout.session.expired` cancels the pending orders. Unpaid card orders are hidden from order lists (`PLACED_ORDER_FILTER`).
+4. **Stock:** adding to the cart reserves stock atomically (`quantity >= n` is part of the update); removing gives it back.
+5. **Vendor payout:** Stripe Connect transfer (`transferVendorSettlements`).
+6. **Rider payout:** transferred when the assigned rider marks the delivery `delivered` (`transferRiderSettlementByOrder`).
+7. **Transfer status:** `transfer.*` and `account.updated` webhook events sync transfer and Connect status.
+8. **Subscriptions:** `subscription.service` has its own webhook for subscriptions and invoices.
 
 Both webhooks are mounted in `src/app.ts` with `express.raw` **before** `express.json()`. They require `STRIPE_WEBHOOK_SECRET` and reject unsigned events.
 
 **Other details:**
 - **Transactions:** many multi-document writes use `mongoose.startSession()` transactions, which require a replica set (Atlas works; a standalone local Mongo does not).
-- **Listing endpoints:** these use `classes/queryBuilder.ts` (`.search().filter().sort().paginate().selectFields()`). `filter()` drops `$`-prefixed keys and object values from query params on purpose, as protection against NoSQL injection.
+- **Listing endpoints:** these use `classes/queryBuilder.ts` (`.search().filter().sort().paginate().selectFields()`). `filter()` drops `$`-prefixed keys and object values from query params on purpose, as protection against NoSQL injection. Fields of the base filter passed to the builder (owner, `is_deleted`, ...) are locked: query params cannot override them.
+- **Ownership:** services take the caller's email from `req.user` and scope by it: cart rows, orders (`getSingleOrder`), products (vendor's own store), pickup requests (assigned rider), profile `get-single` routes (owner or admin).
+- **Login rules:** customers can log in once their email is verified; only vendors, riders and brokers wait for admin approval. OTP: 60 s resend cooldown, 5 attempts. `POST /auth/change-password` needs a Bearer token.
+- **Pickup requests:** opened by the server when a delivery order is placed. Riders see open requests (near `lat`/`lng`), and only their own ongoing/delivered ones. Accepting is atomic (409 when already taken).
 - **Uploads:** `utils/awss3.ts` targets an S3-compatible provider (currently `S3_ENDPOINT=https://s3.zenex.cloud`) with `forcePathStyle`. The env vars are `S3_ACCESS_KEY`, `S3_SECRET_KEY`, `S3_REGION` (defaults to `us-east-1`) and `S3_BUCKET_NAME`. Public file URLs are `S3_BASE_URL` if it's set, otherwise `<S3_ENDPOINT>/<S3_BUCKET_NAME>/<key>`. `deleteFromS3` ignores URLs that don't start with that prefix.
+  - **Temporary placeholder (2026-11-30):** the bucket has no public read access, so `uploadToS3` skips the upload and always returns `PLACEHOLDER_UPLOAD_URL` (a DigitalOcean Spaces image). Set `USE_PLACEHOLDER_UPLOAD = false` in `utils/awss3.ts` once public access works. `deleteFromS3` leaves the placeholder alone because it doesn't match the bucket prefix.
 - **Realtime:** Socket.IO chat lives in `src/app/socket/chat.socket.ts`; connections are JWT-authenticated. Socket CORS is set separately from the Express CORS in `app.ts`.
-- **Email:** `utils/sendEmail.ts` fills `{{placeholders}}` in the HTML templates in `src/app/emailTemplates/`, then POSTs to the external `SEND_EMAIL_URL` service via `axios`. `axios` is only a transitive dependency of `@googlemaps/google-maps-services-js`, so add it to `package.json` before relying on it elsewhere.
+- **Email:** `utils/sendEmail.ts` fills `{{placeholders}}` in the HTML templates in `src/app/emailTemplates/`, then POSTs to the external `SEND_EMAIL_URL` service via `axios`. `sendEmail` never throws; it returns `false` when the mail service fails.
 - **Config:** all env access goes through `src/app/config/index.ts`, except for `GOOGLE_MAPS_API_KEY` and `ADMIN_PASSWORD`. Those two are read from `process.env` at call time, because `app` is imported before dotenv loads in `server.ts`.
 - **Stale build output:** `dist/` may contain stale modules that no longer exist in `src`, e.g. `delivery-chat`; `src/app/modules/delivery-chat/` is an empty folder.
 
@@ -69,15 +73,22 @@ Both webhooks are mounted in `src/app.ts` with `express.raw` **before** `express
 
 `origin/main` was once force-pushed with a forged malware commit. It added a hidden loader in an `init` file, prefixed npm scripts with `node init`, and hid a blockchain-fetched `new Function(...)` payload behind whitespace padding on one line of `src/server.ts`. The repo has since been restored. Local tag `malware-evidence-2940f65` keeps the bad commit for reference.
 
-**Reinfection (found 2026-11-30):** commits 291a9dc and cd681e8 reached `origin/main` as a normal fast-forward, not a forced push. Their messages claim malware removal, but they re-added `init` and the `node init` script prefixes. Commit a55f891 restored the clean tree, and the merge 9e6d5ba brought in the S3 change. Local tag `malware-evidence-cd681e8` keeps the bad commit for reference. An older commit, f5085fb, also tracked `.env` (it contains `AUTH_API_KEY`), so that key is in public history and must be rotated. Commit messages can lie: always diff the tree.
+**Reinfection (found 2026-11-30):** the old repo (`CodeXdevs26/abe-server`) was infected again by normal, non-forced commits whose messages claimed to remove malware. Commit messages can lie: always diff the tree. On 2026-11-30 the code moved to `emonhassan83/discount-me-backend` with a rewritten history. The tainted commits were dropped and replaced with clean equivalents, and no commit here tracks `init` or `.env`. Local tags `malware-evidence-2940f65` and `malware-evidence-cd681e8` keep the bad commits for reference. `.env` was public in the old repo's history, so its secrets (including `AUTH_API_KEY`) must be rotated. Branches from the old repo (e.g. `fix/audit-fixes-and-ui`) still sit on that tainted history, so bring them in with `git merge --squash` after scanning the diff, never with a plain merge.
 
 **Before pulling or merging remote changes:**
 1. Check the `git fetch` output for `(forced update)`.
 2. Diff the incoming changes.
 3. Look for: very long or whitespace-padded lines; new npm script prefixes; `eval`, `new Function`, `atob`, `child_process`; base64-encoded URLs; changes that remove `.env` from `.gitignore`.
 
-Known open issues from the audit (not yet fixed):
-- Checkout trusts amounts sent by the client.
-- Product update and delete have no ownership check.
-- `validate` skips validation for formData requests that lack a `data` field, which allows mass assignment.
-- Some read and cart endpoints don't check ownership (IDOR).
+## Status (2026-11-30)
+
+The audit issues listed here before (client-trusted checkout amounts, product ownership, unvalidated formData, cart/read IDORs) are fixed, together with: webhook and email failures crashing the process, OTP brute force, order/review data leaks, non-atomic pickup accept and voucher use, true pagination totals for users/stores/earnings.
+
+Still open:
+- `STRIPE_WEBHOOK_SECRET` must be set in every environment; without it both webhooks answer 400 and card orders are only confirmed through `handle-payment-success`.
+- No refunds, and no retry for failed vendor/rider transfers.
+- `PAYMENT_SUCCESS_URL*` must point at a page that calls `handle-payment-success` with the `session_id` (website: `/payment-success`). The mobile app rewrites the intercepted URL itself.
+- Product images in the production database point at an old bucket (`junayed-noman.s3.eu-north-1.amazonaws.com`) that now answers 403; the files have to be re-uploaded or the bucket made readable.
+- `verify-otp` returns a token to vendors/riders/brokers that are not approved yet (login itself is blocked). Decide whether that is wanted.
+- `order_id` is random without a uniqueness check.
+- `npm run lint` has no ESLint config; there are no unit tests. End-to-end tests live outside the repo in `../.local-dev` (see its README).

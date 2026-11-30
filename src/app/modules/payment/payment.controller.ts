@@ -19,7 +19,7 @@ const handlePaymentSuccess = handleAsyncRequest(async (req: any, res) => {
   const query = req.query;
   const result = await paymentServices.handlePaymentSuccess(query);
   if (query.isWeb === "true") {
-    res.redirect(`${config.payment_success_url_web}`);
+    return res.redirect(`${config.payment_success_url_web}`);
   }
   successResponse(res, {
     message: "Payment success handled!",
@@ -36,13 +36,28 @@ const getEarningStatsController = handleAsyncRequest(async (req, res) => {
   });
 });
 
+// Mounted outside the router (raw body), so errors are handled here: an
+// unsigned or badly signed request gets a 400 instead of an unhandled rejection.
 const handleWebhook = async (req: Request, res: Response) => {
-  const result = await paymentServices.handleWebhook(
-    req.body as Buffer,
-    req.headers["stripe-signature"],
-  );
+  try {
+    const result = await paymentServices.handleWebhook(
+      req.body as Buffer,
+      req.headers["stripe-signature"],
+    );
 
-  res.status(200).json(result);
+    res.status(200).json(result);
+  } catch (error: any) {
+    const isSignatureError =
+      error?.type === "StripeSignatureVerificationError" ||
+      (error?.statusCode >= 400 && error?.statusCode < 500);
+    if (!isSignatureError) console.error("Stripe webhook failed:", error);
+    res.status(isSignatureError ? 400 : 500).json({
+      success: false,
+      message: isSignatureError
+        ? error?.message || "Invalid webhook signature"
+        : "Webhook handling failed",
+    });
+  }
 };
 
 const paymentController = {

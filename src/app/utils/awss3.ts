@@ -5,14 +5,27 @@ import multer, { memoryStorage } from "multer";
 import { TFile } from "../interface/file.interface";
 import { AppError } from "../classes/appError";
 
+const endpoint = config.aws.endpoint?.replace(/\/+$/, "");
+
 export const s3Client = new S3Client({
-  // endpoint: config.aws.endpoint as string,
-  region: `${config.aws.region}`,
+  region: config.aws.region,
   credentials: {
     accessKeyId: `${config.aws.accessKeyId}`,
     secretAccessKey: `${config.aws.secretAccessKey}`,
   },
+  // S3-compatible providers need the custom endpoint and path-style URLs
+  ...(endpoint && { endpoint, forcePathStyle: true }),
 });
+
+// Public URL prefix for stored objects (always ends with "/")
+const publicBaseUrl = (() => {
+  const base =
+    config.aws.s3BaseUrl ||
+    (endpoint
+      ? `${endpoint}/${config.aws.bucket}`
+      : `https://${config.aws.bucket}.s3.${config.aws.region}.amazonaws.com`);
+  return base.endsWith("/") ? base : `${base}/`;
+})();
 
 export const uploadWithMulter = multer({
   storage: memoryStorage(),
@@ -34,7 +47,7 @@ export const uploadToS3 = async (file: TFile): Promise<string> => {
     if (!key) {
       throw new AppError(400, "File Upload failed");
     }
-    const url = `${config?.aws?.s3BaseUrl}${fileName}`;
+    const url = `${publicBaseUrl}${fileName}`;
     if (!url) throw new AppError(400, "File Upload failed");
 
     return url;
@@ -46,9 +59,8 @@ export const uploadToS3 = async (file: TFile): Promise<string> => {
 
 // // delete file from s3 bucket
 export const deleteFromS3 = async (url: string) => {
-  const key = decodeURIComponent(
-    url.split(config.aws.s3BaseUrl as string)[1] as string,
-  );
+  if (!url?.startsWith(publicBaseUrl)) return;
+  const key = decodeURIComponent(url.slice(publicBaseUrl.length));
 
   try {
     const command = new DeleteObjectCommand({

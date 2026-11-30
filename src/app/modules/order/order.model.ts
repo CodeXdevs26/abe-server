@@ -5,6 +5,8 @@ const OrderItemSchema = new Schema({
   product: { type: Schema.Types.ObjectId, ref: "Product", required: true },
   quantity: { type: Number, required: true, min: 1 },
   discount: { type: Number, required: false, default: 0 },
+  // unit price charged for this line (after product and customer discounts)
+  amount: { type: Number, required: false },
 });
 
 const orderSchema = new Schema<TOrder>(
@@ -79,6 +81,7 @@ const orderSchema = new Schema<TOrder>(
       required: false,
       default: 0,
     },
+    reward_points_redeemed: { type: Number, required: false, default: 0 },
     stripe_checkout_session_id: {
       type: String,
       required: false,

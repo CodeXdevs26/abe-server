@@ -35,7 +35,7 @@ const getVendorsOrders = handleAsyncRequest(async (req: any, res) => {
 
 const getSingleOrder = handleAsyncRequest(async (req: any, res) => {
   const orderId = req.params.id;
-  const result = await orderService.getSingleOrder(orderId);
+  const result = await orderService.getSingleOrder(orderId, req.user);
   successResponse(res, {
     message: "Order retrieved successfully!",
     data: result,

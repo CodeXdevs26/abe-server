@@ -76,6 +76,7 @@ authRouters.post(
 );
 authRouters.post(
   "/change-password",
+  authVerify(["user", "vendor", "rider", "broker", "admin"]),
   validate(createNewPasswordValidationSchema),
   AuthController.createNewPassword,
 );

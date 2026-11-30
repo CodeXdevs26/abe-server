@@ -9,7 +9,8 @@ const getDashboardStats = async () => {
 
   const totalEarnings = await PaymentModel.aggregate([
     {
-      $match: {},
+      // same definition of earnings as the earnings page
+      $match: { payment_status: "paid" },
     },
     {
       $group: {
@@ -25,12 +26,23 @@ const getDashboardStats = async () => {
   };
 };
 
+// [Jan 1 of the year, Jan 1 of the next year); defaults to the current year
+const getYearRange = (year: number) => {
+  const safeYear =
+    Number.isInteger(Number(year)) && Number(year) > 1970
+      ? Number(year)
+      : new Date().getUTCFullYear();
+  return {
+    start: new Date(Date.UTC(safeYear, 0, 1)),
+    end: new Date(Date.UTC(safeYear + 1, 0, 1)),
+  };
+};
+
 const getUsersOverview = async (year: number) => {
-  const start = new Date(`${year}-01-01`);
-  const end = new Date(`${year}-12-31`);
+  const { start, end } = getYearRange(year);
 
   const match: any = {
-    createdAt: { $gte: start, $lte: end },
+    createdAt: { $gte: start, $lt: end },
   };
 
   const result = await UserModel.aggregate([
@@ -70,11 +82,10 @@ const getUsersOverview = async (year: number) => {
 };
 
 const getEarningOverview = async (year: number) => {
-  const start = new Date(`${year}-01-01`);
-  const end = new Date(`${year}-12-31`);
+  const { start, end } = getYearRange(year);
 
   const match: any = {
-    createdAt: { $gte: start, $lte: end },
+    createdAt: { $gte: start, $lt: end },
     payment_status: "paid", // only real earnings
   };
 

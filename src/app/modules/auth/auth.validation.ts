@@ -39,20 +39,19 @@ export const resetForgottenPasswordSchema = z.object({
     .trim()
     .toLowerCase()
     .nonempty("Email is required"),
-  password: z.string().nonempty("Password is required"),
+  password: z
+    .string()
+    .min(7, "Password must be at least 7 characters long"),
 });
 
 export const createNewPasswordValidationSchema = z.object({
-  email: z
-    .string()
-    .email("Invalid email address")
-    .trim()
-    .toLowerCase()
-    .nonempty("Email is required"),
+  // kept for older clients; the account is taken from the access token
+  email: z.string().optional(),
   oldPassword: z.string().nonempty("Old Password is required"),
-  newPassword: z.string().nonempty("New Password is required"),
+  newPassword: z
+    .string()
+    .min(7, "Password must be at least 7 characters long"),
 });
-
 export const approvalStatusValidationSchema = z.object({
   status: z.enum(["approved", "rejected"]),
 });

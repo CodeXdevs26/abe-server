@@ -94,14 +94,20 @@ const globalErrorHandler = (
         message: err?.message,
       },
     ];
-  } else if (err.name === "JsonWebTokenError") {
+  } else if (err?.name === "JsonWebTokenError") {
     statusCode = 401;
     message = err?.message;
-  } else if (err.name === "TokenExpiredError") {
+  } else if (err?.name === "TokenExpiredError") {
     statusCode = 401;
     message = err?.message;
+  } else if (err?.type === "entity.parse.failed") {
+    statusCode = 400;
+    message = "Invalid JSON body";
+  } else if (err?.type === "entity.too.large") {
+    statusCode = 413;
+    message = "Request body is too large";
   }
-   else if (err.name === "MulterError") {
+   else if (err?.name === "MulterError") {
     statusCode = 400;
       message = err.message;
       errorSource = [
@@ -117,7 +123,7 @@ const globalErrorHandler = (
     success: false,
     message,
     errorSource,
-    err,
+    err: { statusCode, path: err?.path },
     stack: config.node_env === "development" && err?.stack,
   });
 };

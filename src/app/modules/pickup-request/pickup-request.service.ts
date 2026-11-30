@@ -12,6 +12,7 @@ import { TFile } from "../../interface/file.interface";
 import { uploadToS3 } from "../../utils/awss3";
 import VendorModel from "../vendor/vendor.model";
 import { chatServices } from "../chat/chat.service";
+import UserModel from "../user/user.model";
 
 const stripe = new Stripe(config.stripe_secret_key as string, {
   apiVersion: "2025-01-27.acacia",
@@ -26,7 +27,7 @@ const PICKUP_REQUEST_STATUSES = [
 ] as const;
 
 const getSyncedOrderStatus = (status: string) => {
-  if (status === "ongoing" || status === "delivered") {
+  if (status === "ongoing" || status === "delivered" || status === "canceled") {
     return status;
   }
 
@@ -37,8 +38,23 @@ const getSyncedOrderStatus = (status: string) => {
   return null;
 };
 
-const createPickupRequest = async (payload: TPickupRequest) => {
-  const order = await OrderModel.findOne({ _id: payload.order })
+// Delivery requests are opened by the server as soon as an order is placed.
+// This endpoint stays for clients that still call it: it returns the existing
+// request, or opens one for the caller's own placed delivery order.
+const createPickupRequest = async (
+  payload: TPickupRequest,
+  currentUserEmail: string,
+) => {
+  const customer = await UserModel.findOne({
+    email: currentUserEmail,
+    is_deleted: false,
+  }).select("_id");
+  if (!customer) throw new AppError(404, "No current user found!");
+
+  const order = await OrderModel.findOne({
+    _id: payload.order,
+    customer: customer._id,
+  })
     .populate(
       "shipping_address",
       "country state city zip_code street_address house_no address location_coordinates",
@@ -52,6 +68,16 @@ const createPickupRequest = async (payload: TPickupRequest) => {
   // Only delivery orders need pickup requests
   if (order.fulfillment_type !== "delivery") {
     throw new AppError(400, "Pickup requests are only for delivery orders");
+  }
+
+  const existingRequest = await PickupRequestModel.findOne({
+    order: order._id,
+  });
+  if (existingRequest) return existingRequest;
+
+  // A card order must be paid before a rider is sent for it
+  if (order.payment_method === "stripe" && order.payment_status !== "paid") {
+    throw new AppError(400, "The order has not been paid yet");
   }
 
   if (order.status !== "received")
@@ -80,17 +106,39 @@ const createPickupRequest = async (payload: TPickupRequest) => {
     );
   }
 
-  const pickupRequest = await PickupRequestModel.findOne({
-    order: payload.order,
+  const result = await PickupRequestModel.create({
+    order: order._id,
+    status: "requesting",
+    rejections: [],
+    delivery_location,
+    delivery_coordinates,
   });
-  if (pickupRequest)
-    throw new AppError(400, `The order is already ${pickupRequest.status}`);
-  payload.delivery_location = delivery_location;
-  payload.delivery_coordinates = delivery_coordinates;
-  const result = await PickupRequestModel.create(payload);
+  await OrderModel.updateOne(
+    { _id: order._id },
+    { pickupRequest: result._id },
+  );
   return result;
 };
 
+const PICKUP_REQUEST_POPULATE = {
+  path: "order",
+  model: "Order",
+  populate: [
+    { path: "store", model: "Store", select: "name location" },
+    { path: "customer", model: "User", select: "name image" },
+    { path: "shipping_address", model: "Shipping" },
+    { path: "billing_address", model: "Billing" },
+    { path: "items.product", model: "Product", select: "name images" },
+  ],
+};
+
+/**
+ * What a rider can see:
+ *  - "requesting": open requests (near the given coordinates, when sent)
+ *    that this rider has not declined
+ *  - "ongoing" / "delivered": only this rider's own deliveries
+ *  - "canceled": this rider's canceled deliveries and requests they declined
+ */
 const getAllPickupRequests = async (
   currentUserEmail: string,
   query: Record<string, any>,
@@ -102,26 +150,9 @@ const getAllPickupRequests = async (
   });
   if (!rider) throw new AppError(404, "Rider account not found");
 
-  // Get coordinates from query params (lng, lat)
-  const lng = query.lng ? parseFloat(query.lng) : null;
-  const lat = query.lat ? parseFloat(query.lat) : null;
-
-  // Build store query based on provided coordinates
-  let storeIds: any[] = [];
-  if (lng !== null && lat !== null) {
-    const nearbyStores = await StoreModel.find({
-      location: {
-        $near: {
-          $geometry: {
-            type: "Point" as const,
-            coordinates: [lng, lat],
-          },
-          $maxDistance: MAX_DISTANCE_KM * 1000,
-        },
-      },
-    }).select("_id");
-    storeIds = nearbyStores.map((s: any) => s._id);
-  }
+  const lng = Number.parseFloat(query.lng);
+  const lat = Number.parseFloat(query.lat);
+  const hasCoordinates = Number.isFinite(lng) && Number.isFinite(lat);
 
   const statusQuery = Array.isArray(query.status)
     ? query.status
@@ -129,81 +160,86 @@ const getAllPickupRequests = async (
       ? query.status.split(",")
       : [];
 
-  const statuses = statusQuery
-    .map((status) => String(status).trim())
-    .filter((status): status is (typeof PICKUP_REQUEST_STATUSES)[number] =>
+  let statuses = statusQuery
+    .map((status: any) => String(status).trim())
+    .filter((status: any): status is (typeof PICKUP_REQUEST_STATUSES)[number] =>
       PICKUP_REQUEST_STATUSES.includes(
         status as (typeof PICKUP_REQUEST_STATUSES)[number],
       ),
     );
+  if (statuses.length === 0) statuses = [...PICKUP_REQUEST_STATUSES];
 
-  const pickupRequestFilter: Record<string, any> = {
-    // rejections: { $nin: [rider._id] },
-  };
+  const conditions: Record<string, any>[] = [];
 
-  if (statuses.length > 0) {
-    pickupRequestFilter.status = { $in: statuses };
-  }
-
-  // Get pickup requests with orders populated
-  const pickupRequests = await PickupRequestModel.find(pickupRequestFilter)
-    .populate({
-      path: "order",
-      model: "Order",
-      populate: [
-        {
-          path: "store",
-          model: "Store",
-          select: "name location",
-        },
-        {
-          path: "customer",
-          model: "User",
-          select: "name image",
-        },
-        {
-          path: "shipping_address",
-          model: "Shipping",
-        },
-        {
-          path: "billing_address",
-          model: "Billing",
-        },
-        {
-          path: "items.product",
-          model: "Product",
-          select: "name images",
-        },
-      ],
-    })
-    .select(
-      "order delivery_location delivery_coordinates delivery_proof_image status rejections",
-    );
-
-  // Filter by store if we have nearby stores
-  let filteredRequests = pickupRequests;
-  if (storeIds.length > 0) {
-    filteredRequests = pickupRequests.filter(
-      (pr: any) =>
-        pr.order && storeIds.some((id: any) => id.equals(pr.order.store)),
-    );
-  }
-
-  // Manual pagination
-  const page = Number(query.page) || 1;
-  const limit = Number(query.limit) || 10;
-  const skip = (page - 1) * limit;
-  const total = filteredRequests.length;
-  const data = filteredRequests.slice(skip, skip + limit).map((pr: any) => {
-    const isCancelled =
-      pr.rejections?.some((id: any) => id.equals(rider._id)) || false;
-
-    return {
-      ...pr.toObject(),
-      status: isCancelled ? "canceled" : pr.status,
-      isCancelled,
+  if (statuses.includes("requesting")) {
+    const openRequests: Record<string, any> = {
+      status: "requesting",
+      rejections: { $nin: [rider._id] },
     };
-  });
+
+    if (hasCoordinates) {
+      const nearbyStores = await StoreModel.find({
+        location: {
+          $near: {
+            $geometry: { type: "Point" as const, coordinates: [lng, lat] },
+            $maxDistance: MAX_DISTANCE_KM * 1000,
+          },
+        },
+      }).select("_id");
+      const nearbyOrderIds = await OrderModel.find({
+        store: { $in: nearbyStores.map((store: any) => store._id) },
+        fulfillment_type: "delivery",
+        status: "received",
+      }).distinct("_id");
+      openRequests.order = { $in: nearbyOrderIds };
+    }
+
+    conditions.push(openRequests);
+  }
+
+  const ownStatuses = statuses.filter(
+    (status: string) => status === "ongoing" || status === "delivered",
+  );
+  if (ownStatuses.length > 0) {
+    conditions.push({ status: { $in: ownStatuses }, rider: rider._id });
+  }
+
+  if (statuses.includes("canceled")) {
+    conditions.push({ status: "canceled", rider: rider._id });
+    conditions.push({ status: "requesting", rejections: rider._id });
+  }
+
+  const filter = { $or: conditions };
+  const page = Math.max(1, Math.floor(Number(query.page)) || 1);
+  const limit = Math.min(
+    100,
+    Math.max(1, Math.floor(Number(query.limit)) || 10),
+  );
+
+  const [pickupRequests, total] = await Promise.all([
+    PickupRequestModel.find(filter)
+      .populate(PICKUP_REQUEST_POPULATE)
+      .select(
+        "order delivery_location delivery_coordinates delivery_proof_image status rejections rider",
+      )
+      .sort({ _id: -1 })
+      .skip((page - 1) * limit)
+      .limit(limit),
+    PickupRequestModel.countDocuments(filter),
+  ]);
+
+  const data = pickupRequests
+    .filter((pr: any) => pr.order)
+    .map((pr: any) => {
+      const isCancelled =
+        pr.rejections?.some((id: any) => id.equals(rider._id)) || false;
+
+      return {
+        ...pr.toObject(),
+        status: isCancelled ? "canceled" : pr.status,
+        isCancelled,
+      };
+    });
 
   return {
     data,
@@ -260,9 +296,18 @@ const getSinglePickupRequest = async (id: string, currentUserEmail?: string) => 
       ],
     })
     .select(
-      "order delivery_location delivery_coordinates delivery_proof_image status rejections",
+      "order delivery_location delivery_coordinates delivery_proof_image status rejections rider",
     )
     .lean();
+
+  if (!result) throw new AppError(404, "Pickup request not found!");
+  const assignedRider = (result as any).rider?.toString() || null;
+  if (
+    (result as any).status !== "requesting" &&
+    (!riderId || assignedRider !== riderId)
+  ) {
+    throw new AppError(404, "Pickup request not found!");
+  }
 
   const isCancelled =
     riderId
@@ -318,18 +363,20 @@ const acceptRequest = async (id: string, currentUserEmail: string) => {
   });
   if (!rider) throw new AppError(404, "Rider account not found");
 
-  const pickupRequest = await PickupRequestModel.findOne({
-    _id: id,
-    status: "requesting",
-    rejections: { $nin: [rider._id] },
-  });
-  if (!pickupRequest) throw new AppError(404, "Pickup request not found!");
-
-  const result = await PickupRequestModel.findByIdAndUpdate(
-    pickupRequest._id,
+  // Claim in one step: when two riders accept at once only one succeeds
+  const pickupRequest = await PickupRequestModel.findOneAndUpdate(
+    {
+      _id: id,
+      status: "requesting",
+      rejections: { $nin: [rider._id] },
+    },
     { status: "ongoing", rider: rider._id },
     { new: true },
   );
+  if (!pickupRequest) {
+    throw new AppError(409, "This request is no longer available");
+  }
+  const result = pickupRequest;
 
   await OrderModel.findByIdAndUpdate(pickupRequest.order, {
     status: "ongoing",
@@ -377,11 +424,20 @@ const updateRequestStatus = async (
   });
   if (!rider) throw new AppError(404, "Rider account not found");
 
+  // Only the rider who accepted the delivery can move it forward
   const pickupRequest = await PickupRequestModel.findOne({
     _id: id,
-    rejections: { $nin: [rider._id] },
+    rider: rider._id,
   });
   if (!pickupRequest) throw new AppError(404, "Pickup request not found!");
+
+  if (pickupRequest.status === status) return pickupRequest;
+  if (pickupRequest.status !== "ongoing") {
+    throw new AppError(
+      400,
+      `This delivery is already ${pickupRequest.status}`,
+    );
+  }
 
   const updatePayload: Record<string, any> = { status };
 
@@ -389,9 +445,15 @@ const updateRequestStatus = async (
     updatePayload.delivery_proof_image = await uploadToS3(deliveryProofImage);
   }
 
-  const result = await PickupRequestModel.findByIdAndUpdate(id, updatePayload, {
-    new: true,
-  });
+  // conditional update so a delivery is completed (and paid out) only once
+  const result = await PickupRequestModel.findOneAndUpdate(
+    { _id: id, rider: rider._id, status: "ongoing" },
+    updatePayload,
+    { new: true },
+  );
+  if (!result) {
+    throw new AppError(409, "This delivery was already updated");
+  }
 
   const syncedOrderStatus = getSyncedOrderStatus(status);
   if (syncedOrderStatus) {
@@ -402,11 +464,10 @@ const updateRequestStatus = async (
 
   let riderTransferId: string | null = null;
   if (status === "delivered") {
-    const assignedRiderId = pickupRequest.rider || rider._id;
     const settlement =
       await settlementServices.transferRiderSettlementByOrder(
         pickupRequest.order,
-        assignedRiderId,
+        rider._id,
         stripe,
       );
 

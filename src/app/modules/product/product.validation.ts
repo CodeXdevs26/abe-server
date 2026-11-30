@@ -5,8 +5,12 @@ export const createProductValidationSchema = z.object({
   category: z.string().min(1, "Category is required"),
   price: z.number().min(0, "Price must be at least 0"),
   description: z.string().trim().optional(),
-  quantity: z.number().min(0, "Quantity must be at least 0"),
-  discount: z.number().min(0, "Discount must be at least 0").optional(),
+  quantity: z.number().int("Quantity must be a whole number").min(0, "Quantity must be at least 0"),
+  discount: z
+    .number()
+    .min(0, "Discount must be at least 0")
+    .max(100, "Discount cannot be more than 100")
+    .optional(),
 });
 
 export const updateProductValidationSchema = z.object({
@@ -14,8 +18,12 @@ export const updateProductValidationSchema = z.object({
   category: z.string().min(1, "Category is required").optional(),
   price: z.number().min(0, "Price must be at least 0").optional(),
   description: z.string().trim().optional(),
-  quantity: z.number().min(0, "Quantity must be at least 0").optional(),
+  quantity: z.number().int("Quantity must be a whole number").min(0, "Quantity must be at least 0").optional(),
   oldImgsToKeep: z.array(z.string()).optional(),
   imagesToDelete: z.array(z.string()).optional(),
-  discount: z.number().min(0, "Discount must be at least 0").optional(),
+  discount: z
+    .number()
+    .min(0, "Discount must be at least 0")
+    .max(100, "Discount cannot be more than 100")
+    .optional(),
 });

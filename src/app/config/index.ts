@@ -41,12 +41,12 @@ export default {
     process.env.SERVICE_FEE_REWARD_TIER_PERCENT,
   ),
   aws: {
-    accessKeyId: process.env.S3_BUCKET_ACCESS_KEY,
-    secretAccessKey: process.env.S3_BUCKET_SECRET_ACCESS_KEY,
+    accessKeyId: process.env.S3_ACCESS_KEY,
+    secretAccessKey: process.env.S3_SECRET_KEY,
+    region: process.env.S3_REGION || "us-east-1",
+    bucket: process.env.S3_BUCKET_NAME,
+    endpoint: process.env.S3_ENDPOINT,
+    // Optional public URL prefix for uploaded files; defaults to `${endpoint}/${bucket}/`
     s3BaseUrl: process.env.S3_BASE_URL,
-    s3_api: process.env.S3_API,
-    region: process.env.AWS_REGION,
-    bucket: process.env.AWS_BUCKET_NAME,
-    endpoint: process.env.SPACES_API,
   },
 };

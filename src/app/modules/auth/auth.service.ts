@@ -49,6 +49,11 @@ const getLoginPayoutReadyStatus = async (
   return false;
 };
 
+const APPROVAL_REQUIRED_ROLES = ["vendor", "rider", "broker"];
+const OTP_VALIDITY_MS = 7 * 60 * 1000;
+const OTP_RESEND_COOLDOWN_MS = 60 * 1000;
+const MAX_OTP_ATTEMPTS = 5;
+
 const loginUser = async (payload: { email: string; password: string }) => {
   const user = await isUserExist(payload.email);
 
@@ -61,7 +66,9 @@ const loginUser = async (payload: { email: string; password: string }) => {
     throw new AppError(401, "Incorrect password", "password");
   }
 
-  if (user.role !== "admin" && !user.is_approved) {
+  // Vendors, riders and brokers are vetted by an admin before they can work.
+  // Customers only need a verified email.
+  if (APPROVAL_REQUIRED_ROLES.includes(user.role) && !user.is_approved) {
     throw new AppError(403, "Your account is pending admin approval");
   }
 
@@ -133,25 +140,38 @@ const loginUser = async (payload: { email: string; password: string }) => {
 const sendOtp = async (payload: { email: string }) => {
   const user = await isUserExist(payload.email);
 
+  // A fresh code resets the attempt counter, so codes cannot be requested
+  // back to back (that would allow unlimited guessing).
+  if (user.otp_expires) {
+    const issuedAt = new Date(user.otp_expires).getTime() - OTP_VALIDITY_MS;
+    const waitMs = issuedAt + OTP_RESEND_COOLDOWN_MS - Date.now();
+    if (waitMs > 0) {
+      throw new AppError(
+        429,
+        `Please wait ${Math.ceil(waitMs / 1000)} seconds before requesting a new code`,
+      );
+    }
+  }
+
   // generate OTP and send email
   const otp = generateOTP();
   const hashedOtp = await bcrypt.hash(
     otp.toString(),
     Number(config.salt_rounds),
   );
-  const otp_expires = new Date(Date.now() + 7 * 60 * 1000);
+  const otp_expires = new Date(Date.now() + OTP_VALIDITY_MS);
   const subject = `Your OTP Code is Here - Discount Me`;
   const replacements = {
     otp,
   };
   const path = "./src/app/emailTemplates/otp.html";
-  sendEmail(payload.email, subject, path, replacements);
 
   await AuthModel.findByIdAndUpdate(
     user._id,
     { otp: hashedOtp, otp_expires, otp_attempts: 0 },
     { new: true },
   );
+  sendEmail(payload.email, subject, path, replacements);
 };
 
 const verifyOtp = async (payload: {
@@ -161,26 +181,41 @@ const verifyOtp = async (payload: {
 }) => {
   const user = await isUserExist(payload.email);
 
-  // check OTP attempts
-  if (user.otp_attempts! > 3) {
-    throw new AppError(StatusCodes.BAD_REQUEST, "OTP attempts exceeded", "otp");
-  }
-
-  user.otp_attempts = user.otp_attempts ? user.otp_attempts! + 1 : 1;
-  user.save();
-
   if (!user.otp) {
     throw new AppError(StatusCodes.BAD_REQUEST, "OTP not found", "otp");
   }
 
-  // verify OTP
-  const isOtpMatch = await bcrypt.compare(payload.otp, user.otp as string);
-  if (!isOtpMatch) {
-    throw new AppError(StatusCodes.BAD_REQUEST, "Invalid OTP", "otp");
+  if (!user.otp_expires || user.otp_expires < new Date()) {
+    throw new AppError(StatusCodes.BAD_REQUEST, "OTP has expired", "otp");
   }
 
-  if (user.otp_expires! < new Date()) {
-    throw new AppError(StatusCodes.BAD_REQUEST, "OTP has expired", "otp");
+  // Count the attempt atomically so parallel guesses cannot share a counter
+  const counted = await AuthModel.findOneAndUpdate(
+    {
+      _id: user._id,
+      $or: [
+        { otp_attempts: { $exists: false } },
+        { otp_attempts: null },
+        { otp_attempts: { $lt: MAX_OTP_ATTEMPTS } },
+      ],
+    },
+    { $inc: { otp_attempts: 1 } },
+  );
+  if (!counted) {
+    throw new AppError(
+      StatusCodes.BAD_REQUEST,
+      "OTP attempts exceeded. Please request a new code",
+      "otp",
+    );
+  }
+
+  // verify OTP
+  const isOtpMatch = await bcrypt.compare(
+    String(payload.otp),
+    user.otp as string,
+  );
+  if (!isOtpMatch) {
+    throw new AppError(StatusCodes.BAD_REQUEST, "Invalid OTP", "otp");
   }
 
   if (payload.verify_account) {
@@ -257,6 +292,7 @@ const resetForgottenPassword = async (payload: {
   return { token };
 };
 
+// `email` is the authenticated account (taken from the token by the controller)
 const createNewPassword = async (payload: {
   email: string;
   oldPassword: string;
@@ -270,8 +306,9 @@ const createNewPassword = async (payload: {
     user.password,
   );
   if (!isPasswordMatch) {
+    // 400, not 401: the session is valid, only the supplied password is wrong
     throw new AppError(
-      StatusCodes.UNAUTHORIZED,
+      StatusCodes.BAD_REQUEST,
       "Incorrect old password",
       "password",
     );
@@ -303,10 +340,15 @@ const createNewPassword = async (payload: {
 
 const getNewAccessToken = async (token: string) => {
   // verify token
-  const decoded = jsonwebtoken.verify(
-    token,
-    config.jwt_refresh_secret as string,
-  ) as JwtPayload;
+  let decoded: JwtPayload;
+  try {
+    decoded = jsonwebtoken.verify(
+      token,
+      config.jwt_refresh_secret as string,
+    ) as JwtPayload;
+  } catch {
+    throw new AppError(401, "Invalid or expired refresh token");
+  }
   const user = await AuthModel.findOne({
     email: decoded.email,
     is_deleted: false,
@@ -378,66 +420,94 @@ const changeUserStatus = async (email: string) => {
   }
 };
 
-const getAllUsers = async (query: Record<string, any>) => {
-  const { role, ...restQuery } = query;
-  const searchableFields = ["name", "email", "location", "contact"];
+const USER_LIST_ROLES = ["user", "vendor", "rider", "broker"] as const;
 
-  const userModels: { [key: string]: any } = {
-    user: UserModel,
-    vendor: VendorModel,
-    rider: RiderModel,
-    broker: BrokerModel,
+const escapeRegex = (value: string) =>
+  value.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+
+// One paginated list across the four role collections, newest first.
+const getAllUsers = async (query: Record<string, any>) => {
+  const collections: Record<string, string> = {
+    user: UserModel.collection.name,
+    vendor: VendorModel.collection.name,
+    rider: RiderModel.collection.name,
+    broker: BrokerModel.collection.name,
   };
 
-  const modelsToQuery = role ? [role] : ["user", "vendor", "rider", "broker"];
-  const results: any[] = [];
+  const roles = USER_LIST_ROLES.includes(query.role)
+    ? [query.role as string]
+    : [...USER_LIST_ROLES];
 
-  for (const modelName of modelsToQuery) {
-    const Model = userModels[modelName];
-    if (!Model) continue;
-
-    const userQuery = new QueryBuilder(
-      Model.find({
-        is_deleted: false,
-      }),
-      restQuery,
-    )
-      .search(searchableFields)
-      .filter()
-      .sort()
-      .paginate()
-      .selectFields();
-
-    const result = await userQuery.queryModel;
-    const emails = result.map((user: any) => user.email);
-    const authRecords = await AuthModel.find({
-      email: { $in: emails },
-      is_deleted: false,
-    })
-      .select("_id email role is_approved is_email_verified is_blocked")
-      .lean();
-    const authMap = new Map(authRecords.map((auth: any) => [auth.email, auth]));
-    const usersWithRole = result.map((user: any) => ({
-      ...user.toObject(),
-      role: modelName,
-      auth_id: authMap.get(user.email)?._id || null,
-      is_approved:
-        authMap.get(user.email)?.is_approved ?? user.is_approved ?? false,
-      is_email_verified: authMap.get(user.email)?.is_email_verified ?? false,
-      auth_is_blocked: authMap.get(user.email)?.is_blocked ?? false,
-      document: user.document ?? null,
-      first_responder_type: user.first_responder_type ?? null,
-      first_responder_status: user.first_responder_status ?? null,
+  const match: Record<string, any> = { is_deleted: { $ne: true } };
+  if (typeof query.searchTerm === "string" && query.searchTerm.trim()) {
+    const term = escapeRegex(query.searchTerm.trim());
+    match.$or = ["name", "email", "location", "contact"].map((field) => ({
+      [field]: { $regex: term, $options: "i" },
     }));
-    results.push(...usersWithRole);
   }
 
-  const meta = { total: results.length };
-  return { data: results, meta };
+  const page = Math.max(1, Math.floor(Number(query.page)) || 1);
+  const limit = Math.min(
+    100,
+    Math.max(1, Math.floor(Number(query.limit)) || 10),
+  );
+
+  const rolePipeline = (role: string) => [
+    { $match: match },
+    { $addFields: { role } },
+  ];
+  const [firstRole, ...otherRoles] = roles;
+
+  const [result] = await mongoose.connection
+    .collection(collections[firstRole])
+    .aggregate([
+      ...rolePipeline(firstRole),
+      ...otherRoles.map((role) => ({
+        $unionWith: { coll: collections[role], pipeline: rolePipeline(role) },
+      })),
+      { $sort: { createdAt: -1, _id: 1 } },
+      {
+        $facet: {
+          data: [{ $skip: (page - 1) * limit }, { $limit: limit }],
+          total: [{ $count: "count" }],
+        },
+      },
+    ])
+    .toArray();
+
+  const rows: any[] = result?.data || [];
+  const total: number = result?.total?.[0]?.count || 0;
+
+  const authRecords = await AuthModel.find({
+    email: { $in: rows.map((row) => row.email) },
+    is_deleted: false,
+  })
+    .select("_id email role is_approved is_email_verified is_blocked")
+    .lean();
+  const authMap = new Map(authRecords.map((auth: any) => [auth.email, auth]));
+
+  const data = rows.map((row) => {
+    const auth = authMap.get(row.email);
+    // secrets and internal bookkeeping never leave the server
+    // eslint-disable-next-line @typescript-eslint/no-unused-vars
+    const { __v, rewardPoints, stripe_connect_account_id, ...profile } = row;
+    return {
+      ...profile,
+      auth_id: auth?._id || null,
+      is_approved: auth?.is_approved ?? row.is_approved ?? false,
+      is_email_verified: auth?.is_email_verified ?? false,
+      auth_is_blocked: auth?.is_blocked ?? false,
+      is_blocked: auth?.is_blocked ?? row.is_blocked ?? false,
+      document: row.document ?? null,
+      first_responder_type: row.first_responder_type ?? null,
+      first_responder_status: row.first_responder_status ?? null,
+    };
+  });
+
+  return { data, meta: { total, page, limit } };
 };
 
 const getSingleUserByAuthId = async (id: string) => {
-  console.log("id", id);
   const auth = await AuthModel.findOne({
     _id: id,
     is_deleted: false,
@@ -526,7 +596,6 @@ const updateApprovalStatus = async (
   id: string,
   status: "approved" | "rejected",
 ) => {
-  console.log("id", id);
   const auth = await AuthModel.findOne({
     _id: id,
     is_deleted: false,
@@ -540,9 +609,11 @@ const updateApprovalStatus = async (
   try {
     session.startTransaction();
 
+    // For customers this decision is about their first-responder application
+    // only; rejecting it must not lock them out of their account.
     const updatedAuth = await AuthModel.findByIdAndUpdate(
       auth._id,
-      { is_approved: isApproved },
+      { is_approved: auth.role === "user" ? true : isApproved },
       { session, new: true },
     );
 
@@ -554,7 +625,7 @@ const updateApprovalStatus = async (
         await UserModel.findByIdAndUpdate(
           user._id,
           {
-            is_approved: isApproved,
+            is_approved: true,
             ...(user.first_responder_type
               ? {
                   first_responder_status: isApproved ? "approved" : "rejected",

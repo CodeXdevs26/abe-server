@@ -6,15 +6,13 @@ const getSettingsData = async () => {
   return settings;
 };
 
-const updateSettingsData = async (payload: TSettings) => {
-  const setting = await SettingsModel.findOne({});
-
-  let result = null;
-  if (setting) {
-    result = await SettingsModel.findOneAndUpdate({}, payload, { new: true });
-  } else {
-    result = await SettingsModel.create(payload);
-  }
+// Any subset of fields can be saved; the document is created on first save
+const updateSettingsData = async (payload: Partial<TSettings>) => {
+  const result = await SettingsModel.findOneAndUpdate(
+    {},
+    { $set: payload },
+    { new: true, upsert: true, setDefaultsOnInsert: true },
+  );
   return result;
 };
 

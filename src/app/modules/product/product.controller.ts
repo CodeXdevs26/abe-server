@@ -40,6 +40,7 @@ const updateProduct = handleAsyncRequest(async (req: any, res) => {
   const result = await productService.updateProduct(
     id,
     req.body,
+    req.user.email,
     req.files as any,
   );
   successResponse(res, {
@@ -50,7 +51,7 @@ const updateProduct = handleAsyncRequest(async (req: any, res) => {
 
 const deleteProduct = handleAsyncRequest(async (req: any, res) => {
   const id = req.params.id;
-  const result = await productService.deleteProduct(id);
+  const result = await productService.deleteProduct(id, req.user.email);
   successResponse(res, {
     message: "Product deleted successfully!",
     data: result,
